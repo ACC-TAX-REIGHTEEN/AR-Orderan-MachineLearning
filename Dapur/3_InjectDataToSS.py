@@ -6,32 +6,74 @@ import re
 import socket
 import time
 import warnings
-import gspread
 from google.oauth2.service_account import Credentials
-import pandas as pd
-from rapidfuzz import fuzz, process
+import gspread
 import openpyxl
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
+import pandas as pd
+from rapidfuzz import fuzz, process
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
 socket.setdefaulttimeout(60)
 
 
+def load_config():
+    config = configparser.ConfigParser(
+        inline_comment_prefixes=("#", ";"),
+        allow_no_value=True,
+        strict=False,
+    )
+    config.read("config.conf")
+    return config
+
+
+def safe_str(val, fallback="#N/A"):
+    if (
+        pd.isna(val)
+        or str(val).strip().lower() == "nan"
+        or str(val).strip() == ""
+    ):
+        return fallback
+    return str(val).strip()
+
+
 def read_excel_safe(file_path, **kwargs):
     try:
         return pd.read_excel(file_path, engine="calamine", **kwargs)
-    except (ImportError, ValueError):
-        if str(file_path).lower().endswith(".xlsx"):
-            return pd.read_excel(file_path, engine="openpyxl", **kwargs)
-        return pd.read_excel(file_path, **kwargs)
+    except (ImportError, ValueError, Exception):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            if str(file_path).lower().endswith((".xlsx", ".xlsm")):
+                return pd.read_excel(file_path, engine="openpyxl", **kwargs)
+            return pd.read_excel(file_path, **kwargs)
 
 
-def load_config():
-    config = configparser.ConfigParser()
-    config.read("config.conf")
-    return config
+def read_excel_auto_header(file_path, sheet_name=0, target_column=""):
+    try:
+        df_raw = pd.read_excel(
+            file_path, sheet_name=sheet_name, header=None, engine="calamine"
+        )
+    except (ImportError, ValueError, Exception):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore")
+            df_raw = pd.read_excel(
+                file_path, sheet_name=sheet_name, header=None, engine="openpyxl"
+            )
+
+    target_clean = str(target_column).strip().upper()
+
+    for idx, row in df_raw.iterrows():
+        row_cleaned = [str(val).strip().upper() for val in row.dropna()]
+        if target_clean in row_cleaned:
+            df_clean = df_raw.iloc[idx + 1 :].copy()
+            df_clean.columns = df_raw.iloc[idx].astype(str).str.strip()
+            return df_clean.reset_index(drop=True)
+
+    raise KeyError(
+        f"Kolom target '{target_column}' tidak ditemukan di baris manapun pada file '{file_path}' (Sheet: {sheet_name})"
+    )
 
 
 def get_general_config(config):
@@ -91,91 +133,19 @@ def bersihkan_teks(teks):
     return " ".join(t.split())
 
 
-def extract_dynamic_generic_words(
-    df_ar, col_pelanggan, col_kontak, df_ml=None, df_fb=None, threshold_ratio=0.015
+def standardize_code(
+    code, depo_prefixes="SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI"
 ):
-    token_counter = Counter()
-    unique_texts = set()
-
-    if col_pelanggan and col_pelanggan in df_ar.columns:
-        unique_texts.update(df_ar[col_pelanggan].dropna().astype(str).unique())
-    if col_kontak and col_kontak in df_ar.columns:
-        unique_texts.update(df_ar[col_kontak].dropna().astype(str).unique())
-
-    if df_ml is not None:
-        for col in ["Nama Customer dan Kota", "Hasil_Nama_Rekomendasi"]:
-            if col in df_ml.columns:
-                unique_texts.update(df_ml[col].dropna().astype(str).unique())
-
-    if df_fb is not None:
-        for col in ["KETERANGAN", "NAMA"]:
-            if col in df_fb.columns:
-                unique_texts.update(df_fb[col].dropna().astype(str).unique())
-
-    total_records = len(unique_texts)
-    if total_records == 0:
-        return set()
-
-    for text in unique_texts:
-        tokens = set(bersihkan_teks(text).split())
-        for token in tokens:
-            if len(token) > 1:
-                token_counter[token] += 1
-
-    dynamic_detected = {
-        token
-        for token, count in token_counter.items()
-        if (count / total_records) >= threshold_ratio
-    }
-
-    return dynamic_detected
-
-
-def validate_ml_match(target_clean, candidate_key, dynamic_stopwords=None):
-    if dynamic_stopwords is None:
-        dynamic_stopwords = set()
-
-    target_tokens = set(bersihkan_teks(target_clean).split())
-    candidate_tokens = set(bersihkan_teks(candidate_key).split())
-
-    target_core = [
-        t for t in target_tokens
-        if t not in dynamic_stopwords and len(t) > 1
-    ]
-    if not target_core:
-        target_core = [t for t in target_tokens if len(t) > 1]
-
-    for t_token in target_core:
-        has_match = False
-        if t_token in candidate_tokens:
-            has_match = True
-        else:
-            for cand_t in candidate_tokens:
-                if len(t_token) >= 3 and len(cand_t) >= 3:
-                    if cand_t.startswith(t_token) or t_token.startswith(cand_t):
-                        has_match = True
-                        break
-        if not has_match:
-            return False
-
-    candidate_core = [
-        c for c in candidate_tokens
-        if c not in dynamic_stopwords and len(c) > 1
-    ]
-    for c_token in candidate_core:
-        has_cov = False
-        if c_token in target_tokens:
-            has_cov = True
-        else:
-            for t_tok in target_tokens:
-                if len(c_token) >= 3 and len(t_tok) >= 3:
-                    if c_token.startswith(t_tok) or t_tok.startswith(c_token):
-                        has_cov = True
-                        break
-        if not has_cov:
-            return False
-
-    return True
+    if pd.isna(code):
+        return ""
+    if isinstance(code, float) and code.is_integer():
+        code = int(code)
+    s = str(code).strip().upper()
+    s = re.sub(r"\s*-\s*", "-", s)
+    pattern = rf"^({depo_prefixes})\s*(\d+)"
+    s = re.sub(pattern, r"\1-\2", s)
+    s = re.sub(r"(\d+)([A-Z])$", r"\1 \2", s)
+    return s
 
 
 def format_idr(value):
@@ -252,94 +222,86 @@ def parse_max_jt_date(jt_str):
     return None
 
 
-def standardize_code(
-    code, depo_prefixes="SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI"
+def extract_dynamic_generic_words(
+    df_ar, col_pelanggan, col_kontak, df_ml=None, threshold_ratio=0.015
 ):
-    if pd.isna(code):
-        return ""
-    if isinstance(code, float) and code.is_integer():
-        code = int(code)
-    s = str(code).strip().upper()
-    s = re.sub(r"\s*-\s*", "-", s)
-    pattern = rf"^({depo_prefixes})\s*(\d+)"
-    s = re.sub(pattern, r"\1-\2", s)
-    s = re.sub(r"(\d+)([A-Z])$", r"\1 \2", s)
-    return s
+    token_counter = Counter()
+    unique_texts = set()
+
+    if col_pelanggan and col_pelanggan in df_ar.columns:
+        unique_texts.update(df_ar[col_pelanggan].dropna().astype(str).unique())
+    if col_kontak and col_kontak in df_ar.columns:
+        unique_texts.update(df_ar[col_kontak].dropna().astype(str).unique())
+
+    if df_ml is not None:
+        for col in ["Nama Customer dan Kota", "Hasil_Nama_Rekomendasi"]:
+            if col in df_ml.columns:
+                unique_texts.update(df_ml[col].dropna().astype(str).unique())
+
+    total_records = len(unique_texts)
+    if total_records == 0:
+        return set()
+
+    for text in unique_texts:
+        tokens = set(bersihkan_teks(text).split())
+        for token in tokens:
+            if len(token) > 1:
+                token_counter[token] += 1
+
+    dynamic_detected = {
+        token
+        for token, count in token_counter.items()
+        if (count / total_records) >= threshold_ratio
+    }
+
+    return dynamic_detected
 
 
-def load_minifs_mapping(minifs_file="Minifs_temp.xlsx"):
-    code_to_all_codes = defaultdict(set)
-    if not os.path.exists(minifs_file):
-        return code_to_all_codes
+def validate_ml_match(target_clean, candidate_key, dynamic_stopwords=None):
+    if dynamic_stopwords is None:
+        dynamic_stopwords = set()
 
-    try:
-        df_m = read_excel_safe(minifs_file)
-        df_m.columns = df_m.columns.str.strip()
+    target_tokens = set(bersihkan_teks(target_clean).split())
+    candidate_tokens = set(bersihkan_teks(candidate_key).split())
 
-        col_min = [
-            c
-            for c in df_m.columns
-            if "min" in c.lower() and "pelanggan" in c.lower()
-        ]
-        col_nopel = [
-            c
-            for c in df_m.columns
-            if c.lower() == "no. pelanggan" or c.lower() == "kode pelanggan"
-        ]
+    target_core = [
+        t for t in target_tokens
+        if t not in dynamic_stopwords and len(t) > 1
+    ]
+    if not target_core:
+        target_core = [t for t in target_tokens if len(t) > 1]
 
-        if col_min and col_nopel:
-            c_min = col_min[0]
-            c_nop = col_nopel[0]
+    for t_token in target_core:
+        has_match = False
+        if t_token in candidate_tokens:
+            has_match = True
+        else:
+            for cand_t in candidate_tokens:
+                if len(t_token) >= 3 and len(cand_t) >= 3:
+                    if cand_t.startswith(t_token) or t_token.startswith(cand_t):
+                        has_match = True
+                        break
+        if not has_match:
+            return False
 
-            def clean_c(v):
-                if pd.isna(v):
-                    return ""
-                if isinstance(v, (int, float)):
-                    return str(int(v))
-                s = str(v).strip()
-                if s.endswith(".0"):
-                    s = s[:-2]
-                return s.upper()
+    candidate_core = [
+        c for c in candidate_tokens
+        if c not in dynamic_stopwords and len(c) > 1
+    ]
+    for c_token in candidate_core:
+        has_cov = False
+        if c_token in target_tokens:
+            has_cov = True
+        else:
+            for t_tok in target_tokens:
+                if len(c_token) >= 3 and len(t_tok) >= 3:
+                    if c_token.startswith(t_tok) or t_tok.startswith(c_token):
+                        has_cov = True
+                        break
+        if not has_cov:
+            return False
 
-            df_m["Min_Clean"] = df_m[c_min].apply(clean_c)
-            df_m["Nopel_Clean"] = df_m[c_nop].apply(clean_c)
-
-            min_to_group = defaultdict(set)
-            for _, r in df_m.iterrows():
-                m_val = r["Min_Clean"]
-                n_val = r["Nopel_Clean"]
-                if m_val:
-                    min_to_group[m_val].add(m_val)
-                if n_val:
-                    if m_val:
-                        min_to_group[m_val].add(n_val)
-                    else:
-                        min_to_group[n_val].add(n_val)
-
-            for m_val, group_set in min_to_group.items():
-                for code_item in group_set:
-                    code_to_all_codes[code_item].update(group_set)
-
-    except Exception as e:
-        print(f"--> [WARNING MINIFS]: Gagal memuat Minifs_temp.xlsx: {e}")
-
-    return code_to_all_codes
-
-
-def read_excel_auto_header(file_path, sheet_name=0, target_column=""):
-    df_raw = read_excel_safe(file_path, sheet_name=sheet_name, header=None)
-    target_clean = str(target_column).strip().upper()
-
-    for idx, row in df_raw.iterrows():
-        row_cleaned = [str(val).strip().upper() for val in row.dropna()]
-        if target_clean in row_cleaned:
-            df_clean = df_raw.iloc[idx + 1 :].copy()
-            df_clean.columns = df_raw.iloc[idx].astype(str).str.strip()
-            return df_clean.reset_index(drop=True)
-
-    raise KeyError(
-        f"Kolom target '{target_column}' tidak ditemukan pada file '{file_path}'"
-    )
+    return True
 
 
 def simpan_ar_ke_local_excel(user_ar_rows, nama_pelanggan_resmi, config):
@@ -347,7 +309,7 @@ def simpan_ar_ke_local_excel(user_ar_rows, nama_pelanggan_resmi, config):
         return
 
     save_dir = config.get(
-        "DIR", "save_to_local", fallback=r"E:\ADM IRC AND ZN\2026\AGU\\"
+        "DIR", "save_to_local", fallback=r"E:\ADM IRC AND ZN\2026\DES\\"
     ).strip()
 
     if not os.path.exists(save_dir):
@@ -490,7 +452,7 @@ def simpan_ar_ke_local_excel(user_ar_rows, nama_pelanggan_resmi, config):
         print(f"--> [LOKAL GAGAL] Tidak dapat menyimpan file: {e_save}")
 
 
-def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
+def preload_all_data_to_memory(flag_fraud, fraud_kw, ar_key_filter, config):
     print(
         f"--> RAM PRELOAD Memuat data ke RAM dengan Filter Produk: '{ar_key_filter}'..."
     )
@@ -500,13 +462,17 @@ def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
         "depo",
         fallback="SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI",
     ).strip()
-    minifs_mapping = load_minifs_mapping("Minifs_temp.xlsx")
 
     df_ml_temp = None
     ml_dict = {}
     ml_list = []
-    if os.path.exists("Hasil_Latihan_temp.xlsx"):
-        df_ml_temp = read_excel_safe("Hasil_Latihan_temp.xlsx")
+
+    ml_path = config.get("DIR", "ml_trainning", fallback="Hasil_Latihan_temp.xlsx").strip()
+    if not os.path.exists(ml_path) and os.path.exists("Hasil_Latihan_temp.xlsx"):
+        ml_path = "Hasil_Latihan_temp.xlsx"
+
+    if os.path.exists(ml_path):
+        df_ml_temp = read_excel_safe(ml_path)
         df_ml_temp.columns = df_ml_temp.columns.str.strip()
         if (
             "Nama Customer dan Kota" in df_ml_temp.columns
@@ -524,26 +490,6 @@ def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
                     ml_dict[k] = v
                     if k not in ml_list:
                         ml_list.append(k)
-
-    df_fb_temp = None
-    fb_dict = {}
-    fb_list = []
-    if os.path.exists("FBackCust_temp.xlsx"):
-        df_fb_temp = read_excel_safe("FBackCust_temp.xlsx")
-        df_fb_temp.columns = df_fb_temp.columns.str.strip()
-
-        if "NO." in df_fb_temp.columns:
-            df_fb_temp["NO."] = pd.to_numeric(df_fb_temp["NO."], errors="coerce")
-            df_fb_temp = df_fb_temp.sort_values(by="NO.", ascending=True)
-            df_fb_temp = df_fb_temp.drop_duplicates(subset=["KETERANGAN"], keep="last")
-
-        if "KETERANGAN" in df_fb_temp.columns and "NAMA" in df_fb_temp.columns:
-            for _, row in df_fb_temp.iterrows():
-                ket = bersihkan_teks(row["KETERANGAN"])
-                nama = str(row["NAMA"]).strip()
-                if ket and nama:
-                    fb_dict[ket] = nama
-                    fb_list.append(ket)
 
     ar_memory = defaultdict(list)
     dynamic_stopwords = set()
@@ -566,7 +512,6 @@ def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
             col_pelanggan=col_pelanggan,
             col_kontak=col_kontak,
             df_ml=df_ml_temp,
-            df_fb=df_fb_temp,
             threshold_ratio=0.015,
         )
 
@@ -610,7 +555,7 @@ def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
             df_ar = df_ar[
                 ~df_ar[col_penjual]
                 .astype(str)
-                .str.contains("FRAUD", case=False, na=False)
+                .str.contains(fraud_kw, case=False, na=False, regex=True)
             ]
 
         col_faktur = col_map.get("no. faktur") or col_map.get("no faktur")
@@ -690,10 +635,7 @@ def preload_all_data_to_memory(flag_fraud, ar_key_filter, config):
     return (
         ml_dict,
         ml_list,
-        fb_dict,
-        fb_list,
         ar_memory,
-        minifs_mapping,
         depo_config,
         dynamic_stopwords,
     )
@@ -703,8 +645,6 @@ def resolve_target_name_fast(
     raw_key,
     ml_dict,
     ml_list,
-    fb_dict,
-    fb_list,
     cache_resolver,
     branch_rules,
     dynamic_stopwords=None,
@@ -732,11 +672,6 @@ def resolve_target_name_fast(
             if rule_key in raw_clean:
                 cache_resolver[raw_clean] = target_name
                 return target_name
-
-    if raw_clean in fb_dict:
-        res = fb_dict[raw_clean]
-        cache_resolver[raw_clean] = res
-        return res
 
     if raw_clean in ml_dict:
         res = ml_dict[raw_clean]
@@ -767,30 +702,6 @@ def resolve_target_name_fast(
                     cache_resolver[raw_clean] = res
                     return res
 
-    if fb_list:
-        matches_fb = process.extract(
-            query=raw_clean,
-            choices=list(fb_dict.keys()),
-            scorer=fuzz.token_set_ratio,
-            score_cutoff=65.0,
-            limit=10,
-        )
-        if not matches_fb:
-            matches_fb = process.extract(
-                query=raw_clean,
-                choices=list(fb_dict.keys()),
-                scorer=fuzz.WRatio,
-                score_cutoff=65.0,
-                limit=10,
-            )
-        if matches_fb:
-            for match_item in matches_fb:
-                candidate_key = match_item[0]
-                if validate_ml_match(raw_clean, candidate_key, dynamic_stopwords):
-                    res = fb_dict[candidate_key]
-                    cache_resolver[raw_clean] = res
-                    return res
-
     res = str(raw_key).strip()
     cache_resolver[raw_clean] = res
     return res
@@ -802,7 +713,6 @@ def get_ar_rows_fast(
     ar_memory,
     cache_ar_lookup,
     group_keywords,
-    minifs_mapping,
     depo_config,
     ar_key_filter="",
     dynamic_stopwords=None,
@@ -859,13 +769,6 @@ def get_ar_rows_fast(
         std_c = standardize_code(r_code, depo_config)
         target_codes_set.add(code_upper.lower())
         target_codes_set.add(std_c.lower())
-
-        if code_upper in minifs_mapping:
-            for m_code in minifs_mapping[code_upper]:
-                target_codes_set.add(m_code.lower())
-        if std_c in minifs_mapping:
-            for m_code in minifs_mapping[std_c]:
-                target_codes_set.add(m_code.lower())
 
     combined_code_rows = []
     seen_code_invoices = set()
@@ -1025,23 +928,89 @@ def run_ar_process():
 
     config = load_config()
     group_keywords, branch_rules = get_custom_rules(config)
+    depo_config = config.get(
+        "MAP", "depo", fallback="SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI"
+    ).strip()
 
     flag_fraud = config.get("AR", "ar_data_fraud", fallback="No").strip()
+    raw_fraud_kw = config.get("AR", "ar_data_fraud_keyword", fallback="CASE|FRAUD").strip()
+    fraud_kw = raw_fraud_kw if raw_fraud_kw else "CASE|FRAUD"
+
     flag_codecus = config.get("AR", "ar_data_codecus", fallback="Ya").strip()
     flag_namecus = config.get("AR", "ar_data_namecus", fallback="Ya").strip()
     fallback_prod = config.get("AR", "ar_data_prod", fallback="PCMO").strip()
     flag_dt_order = config.get("AR", "ar_data_dt_order", fallback="Ya").strip()
     flag_calc = config.get("AR", "ar_data_calc", fallback="Ya").strip()
 
-    flag_inv_numb = config.get("AR", "ar_data_inv_numb", fallback="No").strip()
-    flag_inv_dt = config.get("AR", "ar_data_inv_dt", fallback="Ya").strip()
+    flag_avg_age = config.get("AR", "ar_data_avg_age", fallback="No").strip()
+    flag_avg_val = config.get("AR", "ar_data_avg_val", fallback="No").strip()
+    flag_avg_inv = config.get("AR", "ar_data_avg_inv", fallback="No").strip()
+    flag_avg_plaf = config.get("AR", "ar_data_avg_plaf", fallback="Ya").strip()
+    flag_avg_pay = config.get("AR", "ar_data_avg_pay", fallback="Ya").strip()
+    flag_avg_his = config.get("AR", "ar_data_avg_his", fallback="Ya").strip()
+    flag_avg_tier = config.get("AR", "ar_data_avg_tier", fallback="No").strip()
+
+    flag_inv_numb = config.get("AR", "ar_data_inv_numb", fallback="Ya").strip()
+    flag_inv_dt = config.get("AR", "ar_data_inv_dt", fallback="No").strip()
     flag_inv_due = config.get("AR", "ar_data_inv_due", fallback="No").strip()
     flag_inv_val = config.get("AR", "ar_data_inv_val", fallback="Ya").strip()
-    flag_inv_orig = config.get("AR", "ar_data_inv_orig", fallback="Ya").strip()
-    flag_inv_ar = config.get("AR", "ar_data_inv_ar", fallback="No").strip()
-    flag_inv_pay = config.get("AR", "ar_data_inv_pay", fallback="Ya").strip()
+    flag_inv_orig = config.get("AR", "ar_data_inv_orig", fallback="No").strip()
+    flag_inv_ar = config.get("AR", "ar_data_inv_ar", fallback="Ya").strip()
+    flag_inv_pay = config.get("AR", "ar_data_inv_pay", fallback="No").strip()
+    flag_owing = config.get("AR", "ar_data_owing", fallback="Ya").strip()
     flag_giro = config.get("AR", "ar_data_giro", fallback="Ya").strip()
     flag_age = config.get("AR", "ar_data_age", fallback="Ya").strip()
+
+    ow_sheet_name = config.get(
+        "OWCOLKEY", "ow_excel_sheet", fallback="SOLO"
+    ).strip()
+    ow_col_name = config.get(
+        "OWCOLKEY", "ow_excel_col", fallback="Nomor Invoice"
+    ).strip()
+
+    avg_sheet_name = config.get("AVG", "avg_excel_sheet", fallback="IRCZN").strip()
+    avg_key_col = config.get(
+        "AVG", "avg_excel_key", fallback="NO. PELANGGAN"
+    ).strip()
+
+    owing_set = set()
+    if os.path.exists("Owing_temp.xlsx"):
+        try:
+            df_owing = read_excel_auto_header(
+                "Owing_temp.xlsx", sheet_name=ow_sheet_name, target_column=ow_col_name
+            )
+            owing_set = set(df_owing[ow_col_name].dropna().astype(str).str.strip())
+            print(f"--> [OWING] Memuat {len(owing_set)} nomor invoice owing dari Owing_temp.xlsx (Sheet: {ow_sheet_name}).")
+        except Exception as e_ow:
+            print(f"--> [WARNING OWING] Gagal membaca file Owing_temp.xlsx: {e_ow}")
+    elif flag_owing == "Ya":
+        print("--> [INFO] Owing_temp.xlsx tidak ditemukan, fitur pengecekan owing dilewati.")
+
+    df_avg = None
+    if os.path.exists("Avg_temp.xlsx"):
+        try:
+            df_avg = read_excel_auto_header(
+                "Avg_temp.xlsx", sheet_name=avg_sheet_name, target_column=avg_key_col
+            )
+            df_avg["Clean_Kode"] = df_avg[avg_key_col].apply(
+                lambda x: standardize_code(x, depo_config)
+            )
+            print(f"--> [AVG] Memuat {len(df_avg)} baris data performa dari Avg_temp.xlsx (Sheet: {avg_sheet_name}).")
+        except Exception as e_avg:
+            print(f"--> [WARNING AVG] Gagal membaca file Avg_temp.xlsx: {e_avg}")
+    elif any(
+        f == "Ya"
+        for f in [
+            flag_avg_age,
+            flag_avg_val,
+            flag_avg_inv,
+            flag_avg_plaf,
+            flag_avg_pay,
+            flag_avg_his,
+            flag_avg_tier,
+        ]
+    ):
+        print("--> [INFO] Avg_temp.xlsx tidak ditemukan, ringkasan performa AVG akan bernilai #N/A.")
 
     noo_keywords = get_general_config(config)
     daftar_produk = ["irc", "zn"]
@@ -1075,13 +1044,10 @@ def run_ar_process():
         (
             ml_dict,
             ml_list,
-            fb_dict,
-            fb_list,
             ar_memory,
-            minifs_mapping,
             depo_config,
             dynamic_stopwords,
-        ) = preload_all_data_to_memory(flag_fraud, ar_key_filter, config)
+        ) = preload_all_data_to_memory(flag_fraud, fraud_kw, ar_key_filter, config)
 
         cache_resolver = {}
         cache_ar_lookup = {}
@@ -1218,8 +1184,6 @@ def run_ar_process():
                 raw_key,
                 ml_dict,
                 ml_list,
-                fb_dict,
-                fb_list,
                 cache_resolver,
                 branch_rules,
                 dynamic_stopwords,
@@ -1232,7 +1196,6 @@ def run_ar_process():
                 ar_memory,
                 cache_ar_lookup,
                 group_keywords,
-                minifs_mapping,
                 depo_config,
                 ar_key_filter,
                 dynamic_stopwords,
@@ -1261,11 +1224,97 @@ def run_ar_process():
             )
             formatted_piutang_val = format_idr(total_sisa_piutang)
 
+            cust_codes = set()
+            if user_ar_rows:
+                for r in user_ar_rows:
+                    for c_cand in ["Kode Pelanggan", "No. Pelanggan", "kode pelanggan", "no. pelanggan"]:
+                        v_code = r.get(c_cand)
+                        if pd.notna(v_code) and str(v_code).strip() and str(v_code).strip().lower() != "nan":
+                            c_std = standardize_code(str(v_code).strip(), depo_config)
+                            if c_std:
+                                cust_codes.add(c_std)
+
+            for k in str(raw_key).replace("nopel:", "").split("&"):
+                k_c = k.strip()
+                if k_c:
+                    c_std = standardize_code(k_c, depo_config)
+                    if c_std:
+                        cust_codes.add(c_std)
+
+            user_avg_row = pd.DataFrame()
+            if df_avg is not None and not df_avg.empty and cust_codes:
+                user_avg_row = df_avg[df_avg["Clean_Kode"].isin(cust_codes)]
+
+            avg_age = "#N/A"
+            avg_val = "#N/A"
+            avg_inv = "#N/A"
+            plafon = "#N/A"
+            avg_pay = "#N/A"
+            avg_his = "#N/A"
+            avg_tier = "#N/A"
+
+            if not user_avg_row.empty:
+                idx_row = user_avg_row.iloc[0]
+                if flag_avg_age == "Ya":
+                    avg_age = safe_str(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_age", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+                if flag_avg_val == "Ya":
+                    avg_val = format_idr(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_val", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+                if flag_avg_inv == "Ya":
+                    avg_inv = safe_str(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_inv", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+                if flag_avg_plaf == "Ya":
+                    plafon = format_idr(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_plaf", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+                if flag_avg_pay == "Ya":
+                    avg_pay = format_idr(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_pay", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+                if flag_avg_his == "Ya":
+                    his_key = config.get(
+                        "AVG",
+                        "avg_excel_his",
+                        fallback=config.get(
+                            "AVG",
+                            "avg_excel_history",
+                            fallback="AVG HISTORY BAYAR (HARI)",
+                        ),
+                    ).strip()
+                    his_val = safe_str(idx_row.get(his_key, "#N/A"))
+                    avg_his = f"{his_val} HR" if his_val != "#N/A" else "#N/A"
+                if flag_avg_tier == "Ya":
+                    avg_tier = safe_str(
+                        idx_row.get(
+                            config.get("AVG", "avg_excel_tier", fallback="").strip(),
+                            "#N/A",
+                        )
+                    )
+
             note_lines = []
             header_line_parts = []
 
             if flag_codecus == "Ya":
-                header_line_parts.append(str(raw_key))
+                header_line_parts.append(", ".join(sorted(cust_codes)) if cust_codes else str(raw_key))
             if flag_namecus == "Ya":
                 header_line_parts.append(nama_target_resmi)
 
@@ -1284,9 +1333,28 @@ def run_ar_process():
                 note_lines.append(
                     f"Piutang\t\t\t\t\t :  {formatted_piutang_val} "
                 )
+            if flag_avg_tier == "Ya":
+                note_lines.append(f"Tiering\t\t\t\t\t : {avg_tier}")
+            if flag_avg_age == "Ya":
+                note_lines.append(f"Avg Umur Piutang\t\t : {avg_age}")
+            if flag_avg_val == "Ya":
+                note_lines.append(f"Avg Nilai Faktur\t\t\t : {avg_val}")
+            if flag_avg_inv == "Ya":
+                note_lines.append(f"Avg Jumlah Faktur\t\t : {avg_inv}")
             if flag_inv_val == "Ya":
                 note_lines.append(
                     f"Total Faktur Aktif (Inv)\t :  {len(user_ar_rows)} "
+                )
+
+            note_lines.append("")
+
+            if flag_avg_plaf == "Ya":
+                note_lines.append(f"Plafon Kredibilitas\t\t :  {plafon} ")
+            if flag_avg_pay == "Ya":
+                note_lines.append(f"Rata-Rata Bayar\t\t\t :  {avg_pay} ")
+            if flag_avg_his == "Ya":
+                note_lines.append(
+                    f"Rata-Rata History Bayar\t :  {avg_his.replace(' HR', '')} Hari"
                 )
 
             note_lines.append("")
@@ -1423,21 +1491,26 @@ def run_ar_process():
                         [str(x) for x in inv_part if x != ""]
                     )
 
+                    if flag_owing == "Ya":
+                        no_faktur_str = str(inv_row.get("No. Faktur", "")).strip()
+                        if no_faktur_str in owing_set:
+                            line_str += " (OWING)"
+
                     if (
                         flag_giro == "Ya"
                         and "Tanggal JT" in inv_row
-                        and pd.notna(inv_row["Tanggal JT"])
+                        and pd.notna(inv_row.get("Tanggal JT"))
                     ):
                         tgl_jt_giro = format_excel_date(inv_row["Tanggal JT"])
                         if tgl_jt_giro.strip():
                             line_str += f" ({tgl_jt_giro})"
 
                     if flag_fraud == "Ya" and "Nama Penjual" in inv_row:
-                        if (
-                            "FRAUD"
-                            in str(inv_row.get("Nama Penjual", "")).upper()
-                        ):
-                            line_str += " (FRAUD)"
+                        nama_penjual_val = str(inv_row.get("Nama Penjual", ""))
+                        match_fraud = re.search(fraud_kw, nama_penjual_val, flags=re.IGNORECASE)
+                        if match_fraud:
+                            tag_ditemukan = match_fraud.group(0).upper()
+                            line_str += f" ({tag_ditemukan})"
 
                     note_lines.append(line_str)
 

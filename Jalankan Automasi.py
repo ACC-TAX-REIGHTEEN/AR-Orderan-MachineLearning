@@ -1,85 +1,90 @@
-import os
 import subprocess
 import sys
+from pathlib import Path
 
-def verifikasi_folder_dan_file(nama_folder, daftar_file):
-    if not os.path.exists(nama_folder) or not os.path.isdir(nama_folder):
-        print(f"--> Folder '{nama_folder}' tidak ditemukan!")
-        return False
+BASE_DIR = Path(__file__).resolve().parent
+DIR_DAPUR = BASE_DIR / "Dapur"
+DIR_ML = BASE_DIR / "ML"
 
-    file_lengkap = True
-    for file_name in daftar_file:
-        path_file = os.path.join(nama_folder, file_name)
-        if not os.path.isfile(path_file):
-            print(
-                f"--> File '{file_name}' TIDAK ditemukan di dalam folder"
-                f" '{nama_folder}'."
-            )
-            file_lengkap = False
-
-    return file_lengkap
-
-def jalankan_otomatisasi():
-    print("--> Memulai proses automasi")
-
-    folder_dapur = "Dapur"
-    file_dapur_wajib = [
+FILE_WAJIB = {
+    DIR_DAPUR: [
+        "__init__.py",
         "0_DownloaderData.py",
+        "0_HDownloaderData.py",
         "1_CopyData.py",
         "2_AdjDateFormat.py",
         "3_InjectDataToSS.py",
         "config.conf",
         "credentials.json",
-    ]
-
-    folder_ml = "ML"
-    file_ml_wajib = [
+    ],
+    DIR_ML: [
         "Hasil_Latihan_temp.xlsx",
         "LookupData.py",
         "TrainingModel.py",
         "TheTrainningData.xlsx",
-    ]
+    ],
+}
 
-    print("--> Memeriksa struktur folder Dapur...")
-    dapur_ok = verifikasi_folder_dan_file(folder_dapur, file_dapur_wajib)
+ALUR_EKSEKUSI = [
+    {"script": "0_DownloaderData.py", "cwd": DIR_DAPUR, "check": True},
+    {"script": "0_HDownloaderData.py", "cwd": DIR_DAPUR, "check": True},
+    {"script": "1_CopyData.py", "cwd": DIR_DAPUR, "check": True},
+    {"script": "2_AdjDateFormat.py", "cwd": DIR_DAPUR, "check": True},
+    {
+        "script": "3_InjectDataToSS.py",
+        "cwd": DIR_DAPUR,
+        "check": False,
+        "catatan": "Jika script ini berjalan terus dalam loop, tekan Ctrl+C untuk menghentikan.",
+    },
+]
 
-    print("--> Memeriksa struktur folder ML...")
-    ml_ok = verifikasi_folder_dan_file(folder_ml, file_ml_wajib)
+def verifikasi_struktur() -> bool:
+    print("--> Memeriksa kelengkapan struktur direktori dan file...")
+    lengkap = True
 
-    if not dapur_ok or not ml_ok:
+    for folder, daftar_file in FILE_WAJIB.items():
+        if not folder.is_dir():
+            print(f"--> Folder '{folder.name}' tidak ditemukan di: {folder}")
+            lengkap = False
+            continue
+
+        for file_name in daftar_file:
+            path_file = folder / file_name
+            if not path_file.is_file():
+                print(f"--> File '{file_name}' TIDAK ditemukan di dalam folder '{folder.name}'.")
+                lengkap = False
+
+    return lengkap
+
+def jalankan_tahap(tahap: dict) -> None:
+    script = tahap["script"]
+    cwd = tahap["cwd"]
+    check = tahap.get("check", True)
+    catatan = tahap.get("catatan")
+
+    print(f"--> Memulai eksekusi '{script}' di folder '{cwd.name}'...")
+    if catatan:
+        print(f"--> Catatan: {catatan}")
+
+    subprocess.run([sys.executable, script], cwd=cwd, check=check)
+    print(f"--> Eksekusi '{script}' selesai dijalankan.")
+
+def jalankan_otomatisasi() -> None:
+    print("--> Memulai proses automasi...")
+
+    if not verifikasi_struktur():
         print("--> Persyaratan file/folder belum terpenuhi.")
         print("--> Harap lengkapi file yang kurang sebelum melanjutkan.")
         input("--> Tekan Enter untuk keluar...")
         return
 
-    print("--> Semua folder dan file terverifikasi lengkap!")
+    print("--> Semua folder dan file terverifikasi lengkap.")
 
     try:
-        script_0 = "0_DownloaderData.py"
-        print(f"--> Memulai eksekusi '{script_0}' di folder '{folder_dapur}'...")
-        subprocess.run([sys.executable, script_0], cwd=folder_dapur, check=True)
-        print(f"--> Eksekusi '{script_0}' berhasil dijalankan.")
-        
-        script_1 = "1_CopyData.py"
-        print(f"--> Memulai eksekusi '{script_1}' di folder '{folder_dapur}'...")
-        subprocess.run([sys.executable, script_1], cwd=folder_dapur, check=True)
-        print(f"--> Eksekusi '{script_1}' berhasil dijalankan.")
-        
-        script_2 = "2_AdjDateFormat.py"
-        print(f"--> Memulai eksekusi '{script_2}' di folder '{folder_dapur}'...")
-        subprocess.run([sys.executable, script_2], cwd=folder_dapur, check=True)
-        print(f"--> Eksekusi '{script_2}' berhasil dijalankan.")
+        for tahap in ALUR_EKSEKUSI:
+            jalankan_tahap(tahap)
 
-        script_3 = "3_InjectDataToSS.py"
-        print(
-            f"--> Memulai eksekusi '{script_3}' di folder '{folder_dapur}'..."
-        )
-        print(
-            "--> Catatan: Jika script ini berjalan terus dalam loop, tekan Ctrl+C"
-            " untuk menghentikan."
-        )
-
-        subprocess.run([sys.executable, script_3], cwd=folder_dapur)
+        print("--> Seluruh proses automasi selesai dijalankan dengan sukses.")
 
     except subprocess.CalledProcessError as err:
         print(f"--> Terjadi kesalahan saat menjalankan script: {err}")
@@ -87,9 +92,8 @@ def jalankan_otomatisasi():
         print("--> Eksekusi dihentikan oleh pengguna (Ctrl+C).")
     except Exception as e:
         print(f"--> Terjadi kesalahan sistem: {e}")
-
-    print("--> Seluruh proses automasi selesai dijalankan.")
-    input("--> Tekan Enter untuk keluar...")
+    finally:
+        input("--> Tekan Enter untuk keluar...")
 
 if __name__ == "__main__":
     jalankan_otomatisasi()

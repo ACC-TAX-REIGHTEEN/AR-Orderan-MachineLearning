@@ -1,620 +1,775 @@
-# 🤖 AR Orderan — Machine Learning
+# 🤖 AR Orderan — Machine Learning Pipeline
 
-> **Sinkronisasi AR ke Google Sheets order tracker dengan resolusi nama pelanggan berbasis Machine Learning — multi-produk, real-time, dan tanpa ketergantungan internet untuk data AR**
-
-Sistem dua komponen: **pipeline data** (`Dapur/`) yang membaca AR dari `ARVIEWER.xlsm` dan menyuntikkan nilai + cell note ke Google Sheets secara berkala, didukung oleh **modul ML** (`ML/`) yang melatih model resolusi nama pelanggan menggunakan pendekatan hybrid empat lapis (local match → memori historis → RapidFuzz → TF-IDF + k-NN) — memungkinkan pencocokan akurat meski nama yang ditulis di order sheet tidak persis sama dengan nama di sistem AR.
-
----
+> **Sistem orkestrasi dan sinkronisasi data piutang (*Accounts Receivable*) ke Google Sheets Order Tracker secara real-time dengan resolusi nama pelanggan berbasis Machine Learning hybrid, normalisasi multi-cabang/depo, integrasi riwayat performa kredit (AVG), status faktur owing/giro, dan backup otomatis laporan lokal.**
 
 ## 📋 Daftar Isi
 
-- [Gambaran Umum & Konteks](#-gambaran-umum--konteks)
-- [Fitur Utama](#-fitur-utama)
-- [Prasyarat](#-prasyarat)
-- [Struktur Folder & File](#-struktur-folder--file)
-- [Cara Penggunaan](#-cara-penggunaan)
-  - [Tahap 0 — Persiapan Data Training](#tahap-0--persiapan-data-training-lookupdata)
-  - [Tahap 1 — Pelatihan Model ML](#tahap-1--pelatihan-model-ml-trainingmodel)
-  - [Tahap 2 — Jalankan Pipeline Utama](#tahap-2--jalankan-pipeline-utama)
-- [Alur Kerja Lengkap](#-alur-kerja-lengkap)
-- [Detail Tiap Komponen](#-detail-tiap-komponen)
-  - [`LookupData.py` — Persiapan data training](#lookupdata-py--persiapan-data-training)
-  - [`TrainingModel.py` — Pelatihan model hybrid](#trainingmodel-py--pelatihan-model-hybrid)
-  - [`1_CopyData.py` — Ekstraksi data dari ARVIEWER](#1_copydata-py--ekstraksi-data-dari-arviewer)
-  - [`2_InjectDataToSS.py` — Loop sinkronisasi ke Google Sheets](#2_injectdatatos-py--loop-sinkronisasi-ke-google-sheets)
-- [Konfigurasi `config.conf`](#-konfigurasi-configconf)
-- [Format File Data Training](#-format-file-data-training)
-- [Algoritma Resolusi Nama Pelanggan](#-algoritma-resolusi-nama-pelanggan)
-- [Format Output: Cell Value & Cell Note](#-format-output-cell-value--cell-note)
-- [Setup Google Sheets API](#-setup-google-sheets-api)
-- [Troubleshooting](#-troubleshooting)
-- [Catatan Penting](#-catatan-penting)
+* [Gambaran Umum & Konteks Masalah](#-gambaran-umum--konteks-masalah)
 
----
+* [Fitur Utama](#-fitur-utama)
 
-## 🗂️ Gambaran Umum & Konteks
+* [Arsitektur & Alur Kerja Pipeline](#-arsitektur--alur-kerja-pipeline)
 
-Proyek ini memecahkan satu masalah inti di sistem order berbasis Google Sheets: **nama pelanggan yang ditulis di kolom order tidak selalu sama persis dengan nama yang tercatat di sistem AR Accurate**. Misalnya, admin menulis `"Toko Maju Magelang IRC"` sementara sistem AR mencatat `"TOKO MAJU"`.
+* [Struktur Direktori & File](#-struktur-direktori--file)
 
-Alih-alih mengandalkan mapping manual atau download data AVG dari Sheets (seperti pada `Automasi-AR-Orderan`), proyek ini menggunakan pendekatan Machine Learning yang dilatih dari **data historis order nyata** untuk belajar secara otomatis bagaimana menerjemahkan variasi nama pelanggan ke nama kanonik di sistem AR.
+* [Teknologi & Pustaka Dependensi](#-teknologi--pustaka-dependensi)
 
-Sistem ini juga mendukung **dua produk sekaligus** (IRC dan ZN) dari satu sumber ARVIEWER.xlsm, menginjeksi ke dua Google Sheets yang berbeda dalam satu sesi loop.
+* [Prasyarat Sistem & Berkas Wajib](#-prasyarat-sistem--berkas-wajib)
 
-| Aspek | Automasi AR Orderan | AR Orderan ML (proyek ini) |
-|---|---|---|
-| Sumber data AR | `Piutang.xls` dari Accurate | `ARVIEWER.xlsm` (sheet `Source`) |
-| Resolusi nama | AVG Spreadsheet + fuzzy | Model ML (TF-IDF + k-NN + RapidFuzz) |
-| Data referensi | Download dari Google Sheets | File lokal `Hasil_Latihan.xlsx` |
-| Jumlah produk | Satu per run | Multi-produk (IRC, ZN, ...) dalam satu run |
-| Pelanggan cash | `FallbackCash` dari Sheets | `FBackCust.xlsx` dari ARVIEWER |
-| Filter sales | `ar_key_filter` via Kontak | Filter "SR" hardcoded + `ar_key_filter` via Kontak |
+* [Panduan Instalasi & Persiapan](#-panduan-instalasi--persiapan)
 
----
+* [Panduan Pengoperasian](#-panduan-pengoperasian)
+
+  * [Fase 1: Persiapan Data Training (`LookupData.py`)](#fase-1-persiapan-data-training-lookupdatapy)
+
+  * [Fase 2: Pelatihan Model ML Resolusi Pelanggan (`TrainingModel.py`)](#fase-2-pelatihan-model-ml-resolusi-pelanggan-trainingmodelpy)
+
+  * [Fase 3: Menjalankan Automasi Utama (`Jalankan Automasi.py`)](#fase-3-menjalankan-automasi-utama-jalankan-automasipy)
+
+* [Bedah Detail Teknis Tiap Modul](#-bedah-detail-teknis-tiap-modul)
+
+  * [`Jalankan Automasi.py` — Master Orchestrator](#jalankan-automasipy--master-orchestrator)
+
+  * [`0_DownloaderData.py` — Pengunduh Data Cloud Primer](#0_downloaderdatapy--pengunduh-data-cloud-primer)
+
+  * [`0_HDownloaderData.py` — Pengunduh Cadangan / Failover](#0_hdownloaderdatapy--pengunduh-cadangan--failover)
+
+  * [`1_CopyData.py` — Ekstraktor Data AR & ML Bridge](#1_copydatapy--ekstraktor-data-ar--ml-bridge)
+
+  * [`2_AdjDateFormat.py` — Standardisasi Format Tanggal](#2_adjdateformatpy--standardisasi-format-tanggal)
+
+  * [`3_InjectDataToSS.py` — Daemon & Sinkronisasi Google Sheets](#3_injectdatatosspy--daemon--sinkronisasi-google-sheets)
+
+  * [`LookupData.py` — Harvester Data Order Historis](#lookupdatapy--harvester-data-order-historis)
+
+  * [`TrainingModel.py` — Pelatihan Model Klasifikasi Hybrid](#trainingmodelpy--pelatihan-model-klasifikasi-hybrid)
+
+* [Logika Resolusi Nama & Pencegahan False-Positive](#-logika-resolusi-nama--pencegahan-false-positive)
+
+* [Format Output: Nilai Sel, Note, & Arsip Lokal](#-format-output-nilai-sel-note--arsip-lokal)
+
+* [Referensi Parameter Konfigurasi (`config.conf`)](#-referensi-parameter-konfigurasi-configconf)
+
+* [Setup Autentikasi Google Cloud Service Account](#-setup-autentikasi-google-cloud-service-account)
+
+* [Penanganan Masalah Umum (Troubleshooting)](#-penanganan-masalah-umum-troubleshooting)
+
+* [Lisensi & Narahubung](#-lisensi--narahubung)
+
+## 🗂️ Gambaran Umum & Konteks Masalah
+
+Dalam alur administrasi penjualan dan kontrol piutang (*Accounts Receivable*), sales order pada Google Sheets sering diisi dengan penulisan nama pelanggan yang disingkat, variasi kota, atau penamaan non-standar (contoh: `"Sumo Godong"`, `"Toko Rejeki Mgl IRC"`). Di sisi lain, sistem pembukuan resmi (seperti Accurate Desktop / `ARVIEWER.xlsm`) menggunakan nama entitas resmi lengkap (contoh: `"CV. SUMO SUKSES SENTOSA GODONG"`) atau kode pelanggan resmi per depo (`MGL-102`).
+
+Ketidaksesuaian ini menimbulkan tantangan:
+
+1. Pengecekan limit piutang berjalan lambat dan rentan salah hitung.
+
+2. Risiko tertukarnya riwayat performa antar-pelanggan grup atau cabang.
+
+3. Ketergantungan pada pemetaan manual yang rapuh terhadap perubahan nama.
+
+**AR Orderan ML Pipeline** memecahkan masalah ini dengan menghubungkan:
+
+* **Pelatihan Machine Learning Offline** berbasis data transaksi historis untuk mempelajari ragam variasi penamaan pelanggan.
+
+* **Dynamic Stopwords Extraction & Token Validation** yang memfilter nama wilayah/kata generik frekuensi tinggi secara dinamis dari korpus data, mencegah terjadinya *false positive*.
+
+* **Pipeline Data Terotomasi** yang mengunduh data pendukung (analisis kredit AVG, invoice owing), mengekstrak data transaksi AR terkini, menormalisasi kode cabang, menyuntikkan ringkasan + rincian faktur ke Google Sheets secara berkala (*real-time daemon*), serta mengarsipkan rincian piutang ke file Excel lokal per pelanggan.
 
 ## ✨ Fitur Utama
 
-- **Model hybrid 4-lapis** — Resolusi nama menggunakan empat strategi secara berjenjang: local match dari data training, kamus memori historis (exact), RapidFuzz token matching, dan TF-IDF + k-NN cosine similarity — dengan threshold yang dapat dikonfigurasi.
-- **Multi-produk dalam satu eksekusi** — Satu loop `2_InjectDataToSS.py` memproses semua produk yang dikonfigurasi (`irc`, `zn`, dst.) secara berurutan tanpa perlu menjalankan ulang.
-- **RAM preloading** — Seluruh data (ML dict, FBackCust, ARClean) dimuat ke memori sebelum loop baris Google Sheets dimulai, sehingga pencocokan per baris berjalan dalam mikrodetik dengan bantuan cache in-memory.
-- **Batch update 300 baris** — Permintaan update ke Google Sheets dikelompokkan maks 300 per panggilan API untuk efisiensi dan menghindari rate limit.
-- **Pemisah bulan di cell note** — Baris faktur dalam ringkasan dikelompokkan berdasarkan bulan/tahun secara otomatis — dipisahkan baris kosong antar kelompok bulan yang berbeda.
-- **Filter SR + filter produk** — Hanya baris AR dengan `Nama Penjual` mengandung "SR" dan `Nama Kontak` mengandung kode produk (`ar_key_filter`) yang diproses.
-- **Cache resolver & AR lookup** — Nama pelanggan yang sudah pernah diselesaikan atau AR rows yang sudah pernah dicari di-cache agar tidak diproses ulang dalam iterasi yang sama.
-- **Auto-detect header ARVIEWER** — Membaca sheet `Source` ARVIEWER.xlsm dengan deteksi header otomatis berdasarkan keyword kolom, bukan nomor baris yang tetap.
-- **Loop real-time dengan interval** — `2_InjectDataToSS.py` berjalan terus dalam interval yang dikonfigurasi (bawaan 5 menit), menangkap baris order baru secara otomatis.
-- **Toleransi error** — Error pada satu produk tidak menghentikan pemrosesan produk lainnya.
+* **Orkestrasi Terpusat 5-Tahap**: Eksekusi end-to-end terkoordinasi via `Jalankan Automasi.py` dengan validasi integritas struktur folder dan file sebelum proses dimulai.
 
----
+* **Dual-Engine Downloader & Failover**:
 
-## 🔧 Prasyarat
+  * `0_DownloaderData.py` mengunduh data sheet utama (`OWING`, `ARAVG`, `FBACK`).
 
-### Python
-Python **3.8+** disarankan.
+  * `0_HDownloaderData.py` bertindak sebagai failover: mengunduh sheet cadangan (`FBACKOW`, `FBACKARAVG`) jika URL utama kosong.
 
-### Library yang dibutuhkan
+* **Performa Ekstraksi Berkecepatan Tinggi (Calamine Engine)**:
 
-```bash
-pip install pandas openpyxl scikit-learn rapidfuzz gspread google-auth
+  * Pembacaan file Excel besar didukung oleh *Rust-based calamine engine* dengan fallback otomatis ke *openpyxl*.
+
+* **Standardisasi Format Tanggal Indonesia**:
+
+  * `2_AdjDateFormat.py` mengubah format tanggal mentah pada `Tgl Faktur` dan `Jatuh Tempo` menjadi format seragam `D MMM YYYY` (contoh: `15 Jan 2026`).
+
+* **Resolusi Nama Pelanggan Multi-Layer**:
+
+  1. *Branch Rules Mapping* (`kata_kunci_induk|kata_kunci_cabang`).
+
+  2. *Exact Master Match* dari kamus hasil pelatihan ML.
+
+  3. *RapidFuzz Token-Set & Weighted Ratio* (cutoff 65%) dengan validasi cakupan token.
+
+  4. *Dynamic Stopwords Guard* untuk mengabaikan kata wilayah/generik yang frekuensinya tinggi di dataset.
+
+* **Standardisasi Multi-Depo Otomatis**:
+
+  * Membaca dan menormalisasi kode pelanggan lintas depo (`SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI`) menjadi format seragam (misal: `MGL-102`).
+
+* **Pengelompokan Pelanggan Grup (Group Keywords)**:
+
+  * Mendukung konsolidasi piutang untuk grup bisnis/depo yang sama (misal: `Manis Group`) melalui parameter `[GROUP_KEYWORDS]`.
+
+* **Integrasi Metrik Performa AVG & Owing**:
+
+  * Menyematkan data plafon kredit, rata-rata umur piutang, rata-rata nominal faktur, histori bayar, hingga status *Tiering* pelanggan dari `Avg_temp.xlsx`.
+
+  * Menandai nomor invoice berstatus khusus dengan tag `(OWING)`.
+
+* **Ekspor Otomatis Backup Excel Lokal**:
+
+  * Menghasilkan file Excel rincian piutang terformat untuk setiap pelanggan yang diproses ke folder lokal (`save_to_local`) lengkap dengan formula `=SUM(...)` dan tipografi rapi.
+
+* **Deteksi Pelanggan Baru (NOO)**:
+
+  * Mengenali entri *New Opening Outlet* / *NOO* dan membuat catatan awal piutang Rp 0 secara otomatis.
+
+* **Batch Update Google Sheets Terkelompok**:
+
+  * Mengirim payload perubahan per 300 baris untuk efisiensi transfer data dan kepatuhan kuota Google Sheets API.
+
+* **Siklus Loop Standby (Daemon Mode)**:
+
+  * Berjalan berulang tanpa henti dengan interval waktu yang dapat diatur via konfigurasi (`ar_time_interval`).
+
+## 🔄 Arsitektur & Alur Kerja Pipeline
+
+```
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                          FASE OFFLINE: MODUL ML (/ML)                        ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+ [File Arsip Historis Order]            [TheTrainningData.xlsx]
+      (E:\ADM IRC AND ZN\2026)                      │
+                  │                                 │
+                  └────────► LookupData.py ◄────────┘
+                                   │
+                                   ▼
+             TheTrainningData.xlsx (Terisi Kolom E, F, G, H)
+                                   │
+                                   ▼
+                            TrainingModel.py
+               - Bersihkan kode kotor (IRC, ZN, MC, TL, dst)
+               - TF-IDF Vectorizer (char_wb, n-gram 2-4)
+               - NearestNeighbors (Cosine Metric) + RapidFuzz
+                                   │
+                                   ▼
+                        Hasil_Latihan_temp.xlsx
+
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                    FASE ONLINE: PIPELINE UTAMA (/Dapur)                      ║
+║                     Orkestrator: Jalankan Automasi.py                        ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+ [1] 0_DownloaderData.py      --> Unduh OWING, ARAVG, FBACK (Google Sheets -> .xlsx)
+ [2] 0_HDownloaderData.py     --> Cek failover: Unduh cadangan FBACKOW / FBACKARAVG
+ [3] 1_CopyData.py            --> Ekstrak ARClean_temp.xlsx dari ARVIEWER.xlsm
+                                  Salin Hasil_Latihan_temp.xlsx ke lingkungan kerja
+ [4] 2_AdjDateFormat.py       --> Normalisasi kolom tanggal ke format baku Indonesia
+ [5] 3_InjectDataToSS.py      --> DAEMON ENGINE (Looping berkala per interval):
+       │
+       ├─► Preload ke RAM (ARClean, Hasil_Latihan, Avg_temp, Owing_temp)
+       ├─► Deteksi Dynamic Stopwords (Kata generik/kota dari korpus data)
+       ├─► Pemindaian baris kosong pada Google Sheets order (IRC & ZN)
+       ├─► Resolusi Entitas:
+       │     ├─ Deteksi NOO (New Opening Outlet) -> Flag 0
+       │     ├─ Branch Rules (kata_kunci_induk|kata_kunci_cabang)
+       │     ├─ Exact Match ML Dict
+       │     └─ RapidFuzz Token-Set/WRatio + Validasi Token Coverage
+       ├─► Tarik Metrik AVG (Plafon, Umur, Histori Bayar, Tiering)
+       ├─► Deteksi Tag Khusus: (OWING), (Tanggal JT / Giro), (CASE/FRAUD)
+       ├─► Ekspor Backup Excel Lokal ke direktori save_to_local
+       └─► Kirim Batch Update (300 cells/request) ke Google Sheets
+
 ```
 
-| Library | Digunakan di | Kegunaan |
-|---|---|---|
-| `pandas` | Semua | Baca Excel, transformasi, filter |
-| `openpyxl` | `1_CopyData.py` | Baca `.xlsm`, baca/tulis `.xlsx` |
-| `scikit-learn` | `TrainingModel.py` | `TfidfVectorizer`, `NearestNeighbors` |
-| `rapidfuzz` | `TrainingModel.py`, `2_InjectDataToSS.py` | Fuzzy string matching (token_set_ratio) |
-| `gspread` | `2_InjectDataToSS.py` | Klien Google Sheets API |
-| `google-auth` | `2_InjectDataToSS.py` | Autentikasi via Service Account |
-| `re`, `os`, `shutil`, `configparser`, `datetime`, `time`, `collections`, `warnings`, `subprocess`, `sys` | Semua | Standard library |
-
-### Dependensi eksternal
-- **`ARVIEWER.xlsm`** — Workbook dashboard AR (dari proyek ARVIEWER). Harus sudah ada dan berisi data AR terkini di sheet `Source`. Path dikonfigurasi di `[DIR] arvi`.
-- **`Hasil_Latihan.xlsx`** — Hasil pelatihan model ML. Harus ada di folder `ML/` dan disalin ke `Dapur/` oleh `1_CopyData.py`.
-- **`TheTrainningData.xlsx`** — Data training historis. Harus ada di folder `ML/`.
-
----
-
-## 📁 Struktur Folder & File
+## 📁 Struktur Direktori & File
 
 ```
 📦 AR-Orderan-MachineLearning/
 │
-├── 📄 Jalankan Automasi.py          ← Orkestrator pipeline utama. Jalankan ini
+├── 📄 Jalankan Automasi.py          ← Master Orchestrator: Validasi kelengkapan & eksekusi 5 tahap
 │
-├── 📁 Dapur/                        ← Pipeline data (jangan diubah strukturnya)
-│   ├── 📄 __init__.py
-│   ├── 📄 1_CopyData.py             ← Ekstrak data dari ARVIEWER.xlsm + salin ML
-│   ├── 📄 2_InjectDataToSS.py       ← Loop sinkronisasi AR → Google Sheets
-│   ├── 📄 config.conf               ← Konfigurasi path, URL, dan semua flag
-│   └── 📄 credentials.json          ← Kredensial Google Service Account (rahasia!)
+├── 📁 Dapur/                        ← Lingkungan operasional pipeline (Data Engine)
+│   ├── 📄 __init__.py               ← Identitas package (me@ihfandica.com)
+│   ├── 📄 0_DownloaderData.py       ← Modul unduh data sheet cloud primer
+│   ├── 📄 0_HDownloaderData.py      ← Modul unduh cadangan (failover downloader)
+│   ├── 📄 1_CopyData.py             ← Ekstraksi sheet AR dari ARVIEWER & salin file ML
+│   ├── 📄 2_AdjDateFormat.py        ← Normalisasi format tanggal faktur & jatuh tempo
+│   ├── 📄 3_InjectDataToSS.py       ← Mesin utama sinkronisasi AR ke Google Sheets (Daemon)
+│   ├── 📄 config.conf               ← Berkas konfigurasi terpusat (URL, Path, Filter, Flag)
+│   ├── 📄 credentials.json          ← Kredensial Google Service Account (Rahasia!)
+│   ├── 📄 ARClean_temp.xlsx         ← [TEMP] Data AR hasil ekstraksi & pembersihan
+│   ├── 📄 Hasil_Latihan_temp.xlsx   ← [TEMP] Salinan kamus resolusi model ML
+│   ├── 📄 Avg_temp.xlsx             ← [TEMP] Data performa rata-rata debitur
+│   └── 📄 Owing_temp.xlsx           ← [TEMP] Data daftar faktur berstatus owing
 │
-└── 📁 ML/                           ← Modul Machine Learning (jalankan offline)
-    ├── 📄 LookupData.py             ← Persiapan data training dari file historis
-    ├── 📄 TrainingModel.py          ← Latih model hybrid → Hasil_Latihan.xlsx
-    ├── 📄 TheTrainningData.xlsx     ← [INPUT] Data training historis (wajib ada)
-    └── 📄 Hasil_Latihan.xlsx        ← [OUTPUT] Hasil pelatihan (wajib ada setelah training)
+└── 📁 ML/                           ← Modul Machine Learning (Persiapan & Pelatihan Offline)
+    ├── 📄 LookupData.py             ← Utilitas pemetaan nominal order historis ke customer detail
+    ├── 📄 TrainingModel.py          ← Pelatihan model hybrid (TF-IDF, k-NN, RapidFuzz)
+    ├── 📄 TheTrainningData.xlsx     ← [INPUT] Dataset historis orderan & label referensi
+    └── 📄 Hasil_Latihan_temp.xlsx   ← [OUTPUT] Matriks rekomendasi hasil pelatihan
+
 ```
 
-> **Alur ketergantungan file:**
-> `TheTrainningData.xlsx` → `LookupData.py` (isi kolom E–H) → `TrainingModel.py` → `Hasil_Latihan.xlsx` → `1_CopyData.py` (salin ke Dapur/) → `2_InjectDataToSS.py`
+## 🛠️ Teknologi & Pustaka Dependensi
 
----
+### Bahasa & Runtime
 
-## 🚀 Cara Penggunaan
+* **Python 3.8+** (Direkomendasikan Python 3.10 atau 3.11).
 
-Proyek ini memiliki **dua tahap terpisah**: pelatihan model (offline, dilakukan sekali atau periodik) dan eksekusi pipeline (online, berjalan terus-menerus).
+### Pustaka Pihak Ketiga
 
-### Tahap 0 — Persiapan Data Training (`LookupData.py`)
+```
+pip install pandas openpyxl python-calamine requests rapidfuzz scikit-learn gspread google-auth
 
-> Jalankan **hanya** jika `TheTrainningData.xlsx` belum memiliki kolom E–H terisi, atau jika ada data historis baru yang perlu ditambahkan.
+```
 
-1. Buka `ML/LookupData.py` dan ubah variabel `FOLDER_BASE` ke path folder yang berisi file-file order historis:
-   ```python
-   FOLDER_BASE = r"E:\ADM IRC AND ZN\2026"
+| Pustaka | Modul Pengguna | Fungsi Utama | 
+| ----- | ----- | ----- | 
+| `pandas` | Semua modul | Transformasi DataFrame, filtering, sorting, dan pembersihan data tabular. | 
+| `python-calamine` | `1_CopyData`, `2_AdjDateFormat`, `3_InjectDataToSS`, `TrainingModel` | Engine pembaca file Excel berbasis Rust berkecepatan tinggi dengan memory-footprint rendah. | 
+| `openpyxl` | `1_CopyData`, `2_AdjDateFormat`, `3_InjectDataToSS`, `TrainingModel` | Engine pembacaan cadangan, penulisan workbook Excel, dan pembuatan laporan lokal berformat. | 
+| `requests` | `0_DownloaderData`, `0_HDownloaderData` | HTTP client untuk mengunduh file ekspor XLSX langsung dari Google Sheets. | 
+| `rapidfuzz` | `3_InjectDataToSS`, `TrainingModel` | Perhitungan kemiripan string (*Token Set Ratio*, *WRatio*) berbasis C++ teroptimasi. | 
+| `scikit-learn` | `TrainingModel` | Ekstraksi fitur n-gram teks (`TfidfVectorizer`) dan klasifikasi tetangga terdekat (`NearestNeighbors`). | 
+| `gspread` | `3_InjectDataToSS` | Klien resmi interaksi API Google Sheets (baca/tulis/batch update). | 
+| `google-auth` | `3_InjectDataToSS` | Manajemen autentikasi berbasis Service Account OAuth2. | 
+
+## 📦 Prasyarat Sistem & Berkas Wajib
+
+Sebelum menjalankan pipeline, pastikan berkas-berkas berikut tersedia pada jalurnya masing-masing:
+
+1. **`Dapur/credentials.json`**:
+
+   * Berkas kunci Service Account Google Cloud dengan hak akses Editor ke seluruh Google Sheets order yang dituju.
+
+2. **`Dapur/config.conf`**:
+
+   * Berkas konfigurasi operasional yang berisi path lokal, URL Google Sheets, mapping cabang, dan flag tampilan.
+
+3. **`ARVIEWER.xlsm`**:
+
+   * File master AR terkini. Jalur file dikonfigurasi pada section `[DIR] arvi`.
+
+4. **`ML/TheTrainningData.xlsx`**:
+
+   * Dataset referensi pelatihan model resolusi nama pelanggan.
+
+5. **Folder Arsip Laporan Historis**:
+
+   * Folder penyimpanan file Excel transaksi masa lalu untuk rujukan `LookupData.py` (dikonfigurasi pada variabel `FOLDER_BASE`).
+
+## 🚀 Panduan Pengoperasian
+
+Operasional sistem terbagi menjadi dua ranah: **Pelatihan Model ML** (dilakukan secara berkala atau jika ada perubahan/penambahan nama pelanggan baru) dan **Automasi Harian Pipeline** (dieksekusi setiap hari kerja).
+
+### Fase 1: Persiapan Data Training (`LookupData.py`)
+
+> Jalankan fase ini jika terdapat penambahan data transaksi historis baru untuk melengkapi kolom referensi (E, F, G, H) di `TheTrainningData.xlsx`.
+
+1. Buka berkas `ML/LookupData.py` dan sesuaikan jalur folder transaksi historis Anda:
+
    ```
-2. Pastikan `ML/TheTrainningData.xlsx` sudah ada dengan kolom A–D terisi.
-3. Jalankan:
-   ```bash
+   FOLDER_BASE = r"E:\ADM IRC AND ZN\2026"
+   
+   ```
+
+2. Pastikan file `ML/TheTrainningData.xlsx` berada di folder `ML/` dengan kolom A–D terisi.
+
+3. Buka terminal dan jalankan:
+
+   ```
    cd ML
    python LookupData.py
-   ```
-   Skrip akan mengisi kolom `Ekstrak_Sales (E)`, `Ekstrak_Customer_Detail (F)`, `Ekstrak_SR (G)`, dan `Ekstrak_Tgl_Nota (H)` di `TheTrainningData.xlsx`.
-
-### Tahap 1 — Pelatihan Model ML (`TrainingModel.py`)
-
-> Jalankan setiap kali data training diperbarui atau ada pelanggan baru yang perlu dikenali.
-
-```bash
-cd ML
-python TrainingModel.py
-```
-
-Output: `ML/Hasil_Latihan.xlsx` berisi kolom tambahan `Hasil_Nama_Rekomendasi`, `Skor_Kemiripan_%`, `Status_Pencocokan`, `Sumber_Pencocokan`.
-
-### Tahap 2 — Jalankan Pipeline Utama
-
-1. Sesuaikan `Dapur/config.conf` — isi path ARVIEWER, URL Google Sheets, dan flag output.
-2. Pastikan `ML/Hasil_Latihan.xlsx` sudah ada (hasil Tahap 1).
-3. Jalankan:
-   ```bash
-   python "Jalankan Automasi.py"
+   
    ```
 
-Pipeline akan memvalidasi folder dan file, menjalankan `1_CopyData.py` (sekali), lalu masuk ke `2_InjectDataToSS.py` yang berjalan dalam loop tanpa henti. Tekan **`Ctrl+C`** untuk menghentikan.
+4. Skrip akan mencocokkan nilai nominal pada kolom D terhadap seluruh file di folder referensi dan mengisikan kolom:
 
----
+   * `Ekstrak_Sales (E)`
 
-## 🔄 Alur Kerja Lengkap
+   * `Ekstrak_Customer_Detail (F)` *(Referensi nama resmi)*
 
-```
-╔══════════════════════════════════════════════════════════════╗
-║  OFFLINE — Persiapan & Pelatihan Model (ML/)                ║
-╚══════════════════════════════════════════════════════════════╝
+   * `Ekstrak_SR (G)`
 
-[File order historis]     [TheTrainningData.xlsx (kolom A–D)]
-     (FOLDER_BASE)                      │
-          │                             │
-          └──────── LookupData.py ──────┘
-                          │
-                          │  Isi kolom E: Sales
-                          │  Isi kolom F: Customer Detail  ← kunci referensi utama
-                          │  Isi kolom G: SR Code
-                          │  Isi kolom H: Tgl Nota
-                          ↓
-               TheTrainningData.xlsx (lengkap)
-                          │
-                          │
-                   TrainingModel.py
-                    (Hybrid 4-lapis)
-                          │
-                          ↓
-               Hasil_Latihan.xlsx
-                (kolom Hasil_Nama_Rekomendasi, Skor, Status, Sumber)
+   * `Ekstrak_Tgl_Nota (H)`
 
+### Fase 2: Pelatihan Model ML Resolusi Pelanggan (`TrainingModel.py`)
 
-╔══════════════════════════════════════════════════════════════╗
-║  ONLINE — Pipeline Sinkronisasi (Dapur/)                    ║
-╚══════════════════════════════════════════════════════════════╝
+> Jalankan fase ini setelah `TheTrainningData.xlsx` siap atau saat terdapat entri nama pelanggan yang perlu diperbarui modelnya.
 
-[ARVIEWER.xlsm]                  [Hasil_Latihan.xlsx]
-  sheet: Source    ──────────┐         │
-  sheet: Nama Pelanggan SS ──┤   1_CopyData.py   ←───────────────────┘
-                              │         │
-                              │   ARClean_temp.xlsx (dari sheet Source)
-                              │   FBackCust.xlsx (dari sheet Nama Pelanggan SS)
-                              │   Hasil_Latihan.xlsx (disalin ke Dapur/)
-                              │
-                              ↓
-                    2_InjectDataToSS.py
-                     LOOP ∞ (tiap N menit)
-                          │
-                     Per produk (irc, zn):
-                          │
-                     [1] Preload ke RAM:
-                          │   ml_dict (dari Hasil_Latihan)
-                          │   fb_dict (dari FBackCust)
-                          │   ar_memory (dari ARClean, filter SR + filter produk)
-                          │
-                     [2] Buka Google Sheets produk
-                          │
-                     [3] Per baris kosong di kolom target:
-                          │   resolve_target_name_fast()
-                          │     → Cek ml_dict (exact)
-                          │     → Cek fb_dict (exact)
-                          │     → Fuzzy RapidFuzz ke fb_list (threshold 60%)
-                          │     → Fallback: gunakan raw input
-                          │
-                          │   get_ar_rows_fast()
-                          │     → Cek ar_memory (exact)
-                          │     → Fuzzy RapidFuzz ke ar_memory keys (threshold 80%)
-                          │
-                          │   Bangun cell note + nilai total piutang
-                          │   Tambahkan ke batch requests
-                          │
-                     [4] Kirim batch (maks 300 per panggilan)
-                          │
-                     Tunggu interval → ulangi
-```
+1. Jalankan proses pelatihan:
 
----
+   ```
+   cd ML
+   python TrainingModel.py
+   
+   ```
 
-## 🔍 Detail Tiap Komponen
+2. Proses ini akan:
 
-### `LookupData.py` — Persiapan data training
+   * Membersihkan prefiks/sufiks kotor seperti `IRC`, `ZN`, `TT`, `TL`, `MC`, dsb.
 
-Skrip utilitas **offline** yang membangun kamus `{nominal: (sales, customer, sr_code, tgl_nota)}` dari semua file Excel historis di `FOLDER_BASE`.
+   * Melatih representasi teks `TF-IDF` (n-gram karakter 2–4).
 
-**Logika parsing nama file:**
-File historis diharapkan memiliki nama dengan format: `Sales, CustomerDetail, SRCode, TglNota.xlsx`. Skrip memisahkan bagian-bagian ini dengan koma.
+   * Membangun model indeks `NearestNeighbors` berbasis *cosine metric*.
+
+   * Mengeksekusi pencocokan hybrid bertingkat (Local Match → Memori Historis → RapidFuzz → k-NN Cosine Similarity).
+
+3. Berkas keluaran `ML/Hasil_Latihan_temp.xlsx` akan terbuat secara otomatis.
+
+### Fase 3: Menjalankan Automasi Utama (`Jalankan Automasi.py`)
+
+Cukup jalankan satu berkas orkestrator dari root repositori:
 
 ```
-"Budi, Toko Makmur Magelang, IRC-001, 15012025.xlsx"
-  ↓
-  Sales    = "Budi"
-  Customer = "Toko Makmur Magelang"    ← ini yang menjadi referensi (kolom F)
-  SR Code  = "IRC-001"
-  Tgl Nota = "15012025"
-```
-
-**Cara kerja lookup:**
-Membaca nilai di kolom D setiap file historis sebagai kunci nominal. Jika nominal yang sama ditemukan di `TheTrainningData.xlsx` (kolom ke-4), baris tersebut diisi dengan data `(Sales, Customer, SR, Tgl)` dari file referensi yang cocok.
-
-> ⚠️ **Wajib ubah sebelum dijalankan:** Ganti nilai `FOLDER_BASE` di baris 8 ke path folder historis Anda.
-
----
-
-### `TrainingModel.py` — Pelatihan model hybrid
-
-Melatih dan mengevaluasi model resolusi nama pelanggan menggunakan data di `TheTrainningData.xlsx`. Menggunakan **empat lapis pencocokan berjenjang** (lihat bagian [Algoritma](#-algoritma-resolusi-nama-pelanggan)).
-
-**Input kolom yang dibutuhkan di `TheTrainningData.xlsx`:**
-
-| Kolom | Nama | Keterangan |
-|---|---|---|
-| `Nama Customer dan Kota` | Input query | Nama seperti yang ditulis di order sheet |
-| `Ekstrak_Customer_Detail (F)` | Referensi utama | Hasil LookupData — nama resmi dari file historis |
-| `Ekstrak_Customer_Detail (F2)` | Referensi manual | Koreksi manual oleh admin (prioritas tertinggi) |
-| `Ekstrak_Customer_Detail (F3)` | Referensi alternatif | Sumber ketiga jika F dan F2 kosong |
-
-**Urutan prioritas sumber:** F2 → F → F3 (F2 dianggap paling akurat karena koreksi manual).
-
-**Output kolom yang ditambahkan ke `TheTrainningData.xlsx`:**
-
-| Kolom | Keterangan |
-|---|---|
-| `Hasil_Nama_Rekomendasi` | Nama kanonik yang direkomendasikan model |
-| `Skor_Kemiripan_%` | Skor kemiripan (0–100) |
-| `Status_Pencocokan` | Status detail: `SUCCESS (Match Lokal)`, `SUCCESS (RapidFuzz Match)`, dll. |
-| `Sumber_Pencocokan` | Metode yang berhasil mencocokkan |
-
----
-
-### `1_CopyData.py` — Ekstraksi data dari ARVIEWER
-
-Mempersiapkan tiga file kerja di folder `Dapur/`:
-
-| File output | Sumber | Keterangan |
-|---|---|---|
-| `ARClean_temp.xlsx` | ARVIEWER.xlsm sheet `arvi_ar_sheet` | Data AR baris-per-faktur untuk lookup |
-| `FBackCust.xlsx` | ARVIEWER.xlsm sheet `arvi_name_out` | Daftar nama pelanggan resmi (feedback/master) |
-| `Hasil_Latihan.xlsx` | File di path `ml_trainning` | Salinan lokal hasil pelatihan ML |
-
-Header sheet `Source` di ARVIEWER dideteksi otomatis berdasarkan keyword: `NAMA PELANGGAN`, `NAMA CUSTOMER`, `NO. FAKTUR`, `NO FAKTUR`, `TGL FAKTUR`, `SISA PIUTANG`. Fallback ke baris dengan kepadatan kolom terbanyak jika keyword tidak ditemukan.
-
----
-
-### `2_InjectDataToSS.py` — Loop sinkronisasi ke Google Sheets
-
-Inti sistem. Memuat semua data ke RAM, lalu memindai baris kosong di setiap Google Sheets produk dan mengisinya dengan nilai piutang + cell note terstruktur.
-
-**Filter data AR saat preloading:**
+python "Jalankan Automasi.py"
 
 ```
-ARClean_temp.xlsx
-  ├─ Filter: Nama Penjual mengandung "SR" (hardcoded, wajib)
-  ├─ Filter: Nama Kontak mengandung ar_key_filter (misal "IRC" atau "ZN")
-  └─ Filter: Nama Penjual TIDAK mengandung "FRAUD" (jika ar_data_fraud = No)
-```
 
-**Urutan resolusi nama (`resolve_target_name_fast`):**
+**Mekanisme Eksekusi Otomatis:**
 
-```
-Input: nama mentah dari kolom key_col Google Sheets
-  ↓
-1. Exact match di ml_dict (dari Hasil_Latihan.xlsx)
-  ↓ jika gagal
-2. Exact match di fb_dict (dari FBackCust.xlsx)
-  ↓ jika gagal
-3. Fuzzy RapidFuzz token_set_ratio terhadap fb_list (threshold 60%)
-  ↓ jika gagal
-4. Gunakan input mentah apa adanya
-```
+1. **Validasi Struktur**: Memeriksa kelengkapan 8 file wajib di folder `Dapur/` dan 4 file wajib di folder `ML/`.
 
-**Urutan lookup AR (`get_ar_rows_fast`):**
+2. **Tahap 1**: Menjalankan `0_DownloaderData.py` untuk mengunduh master data `Owing`, `Avg`, dan `FallbackCash` via Google Sheets export URL.
 
-```
-Input: nama kanonik (output resolusi)
-  ↓
-1. Cek ar_memory exact (key = bersihkan_teks(nama))
-  ↓ jika tidak ada
-2. Fuzzy RapidFuzz token_set_ratio terhadap semua key ar_memory (threshold 80%, limit 3)
-   → gabungkan baris dari semua match (deduplikasi per No. Faktur)
-```
+3. **Tahap 2**: Menjalankan `0_HDownloaderData.py` untuk mengunduh sheet cadangan jika URL utama kosong.
 
----
+4. **Tahap 3**: Menjalankan `1_CopyData.py` untuk mengekstrak lembar AR dari `ARVIEWER.xlsm` dan memindahkan file model ML ke direktori kerja `Dapur/`.
 
-## ⚙️ Konfigurasi `config.conf`
+5. **Tahap 4**: Menjalankan `2_AdjDateFormat.py` untuk menstandardisasi format penanggalan pada file temporer.
 
-### `[DIR]` — Path file lokal
+6. **Tahap 5**: Menjalankan `3_InjectDataToSS.py` yang akan langsung bekerja dalam **mode standby (looping terus menerus)** sesuai interval waktu pada `config.conf`.
 
-```ini
-[DIR]
-arvi = E:\ADM IRC AND ZN\ARVIEWER.xlsm
-arvi_ar_sheet = Source
-arvi_name_out = Nama Pelanggan SS
-ml_trainning = E:\ADM IRC AND ZN\AR Pusat Machine Learning\ML\Hasil_Latihan.xlsx
-```
+> 💡 **Tips Operasional**: Untuk menghentikan siklus automasi pada Tahap 5, tekan kombinasi tombol **`Ctrl + C`** pada terminal.
 
-| Key | Keterangan |
-|---|---|
-| `arvi` | Path absolut ke file `ARVIEWER.xlsm` (bisa relatif atau absolut) |
-| `arvi_ar_sheet` | Nama sheet di ARVIEWER yang berisi data AR per faktur |
-| `arvi_name_out` | Nama sheet di ARVIEWER yang berisi daftar nama pelanggan resmi |
-| `ml_trainning` | Path ke `Hasil_Latihan.xlsx` yang akan disalin ke `Dapur/` |
+## 🔍 Bedah Detail Teknis Tiap Modul
 
----
+### `Jalankan Automasi.py` — Master Orchestrator
 
-### `[AR]` — Konfigurasi per produk & flag output
+* Menggunakan `pathlib.Path` untuk resolusi direktori absolut independen terhadap lokasi eksekusi terminal.
 
-Setiap produk dikonfigurasi dengan suffix yang sama. Contoh untuk produk `irc` dan `zn`:
+* Mendefinisikan kamus `FILE_WAJIB` guna memverifikasi kelengkapan seluruh modul, konfigurasi, kredensial, dan model sebelum proses diizinkan berjalan.
 
-```ini
-[AR]
-ar_url_irc = https://docs.google.com/spreadsheets/d/ID_SPREADSHEET/edit
-ar_sheet_irc = Sheet1
-ar_key_col_irc = Nama Customer dan Kota
-ar_prod_key_col_irc =
-ar_target_col_irc = Nominal Nota Belum Lunas
-ar_key_filter_irc = IRC
+* Menjalankan setiap subproses secara sekuensial dengan parameter `check=True` pada tahap persiapan (menghentikan eksekusi jika terjadi kegagalan) dan `check=False` pada tahap injeksi utama yang beroperasi secara siklik.
 
-ar_url_zn = https://docs.google.com/spreadsheets/d/ID_SPREADSHEET/edit
-ar_sheet_zn = Form Responses 1
-ar_key_col_zn = Nama Customer dan Kota
-ar_prod_key_col_zn =
-ar_target_col_zn = Nominal Nota Belum Lunas
-ar_key_filter_zn = ZN
+### `0_DownloaderData.py` — Pengunduh Data Cloud Primer
 
-ar_time_interval = 5
-```
+* Mengurai URL Google Sheets yang terdaftar pada seksi `[OWING]`, `[ARAVG]`, dan `[FBACK]` di `config.conf`.
 
-**Kunci konfigurasi per produk (ganti `xxx` dengan suffix produk: `irc`, `zn`, dst.):**
+* Mengekstrak *Spreadsheet ID* dari format URL Google Sheets standar dan menyusun tautan ekspor biner:
+  
 
-| Key | Keterangan |
-|---|---|
-| `ar_url_xxx` | URL Google Sheets target. Kosong → produk ini di-skip |
-| `ar_sheet_xxx` | Nama sheet/tab di spreadsheet |
-| `ar_key_col_xxx` | Kolom berisi nama pelanggan di Google Sheets |
-| `ar_prod_key_col_xxx` | Kolom produk/divisi (opsional, kosong = pakai `ar_data_prod`) |
-| `ar_target_col_xxx` | Kolom yang akan diisi nilai + note AR |
-| `ar_key_filter_xxx` | Kata kunci filter kolom `Nama Kontak` di data AR |
+  $$
+  \text{https://docs.google.com/spreadsheets/d/}\{base\_id\}/\text{export?format=xlsx}
+  $$
 
-**Menambahkan produk baru:** Tambahkan satu blok dengan suffix baru (misal `pcmo`) dan tambahkan suffix-nya ke variabel `daftar_produk` di `2_InjectDataToSS.py`:
-```python
-daftar_produk = ["irc", "zn", "pcmo"]
-```
+* Menyimpan hasil unduhan langsung menjadi file kerja lokal: `Owing_temp.xlsx`, `Avg_temp.xlsx`, dan `FallbackCash_temp.xlsx`.
 
----
+### `0_HDownloaderData.py` — Pengunduh Cadangan / Failover
 
-### Flag output cell note
+* Melindungi pipeline dari kegagalan ketika URL utama pada `config.conf` sengaja dikosongkan.
 
-| Key | Default | Keterangan |
-|---|---|---|
-| `ar_time_interval` | `5` | Interval loop sinkronisasi (menit) |
-| `ar_data_fraud` | `No` | `No` = sembunyikan baris FRAUD; `Ya` = tampilkan + tandai `(FRAUD)` |
-| `ar_data_codecus` | `Ya` | Tampilkan nama mentah (raw key) di header note |
-| `ar_data_namecus` | `Ya` | Tampilkan nama kanonik (hasil resolusi ML) di header note |
-| `ar_data_prod` | — | Nama produk fallback jika `ar_prod_key_col` kosong |
-| `ar_data_dt_order` | `Ya` | Tampilkan tanggal order (kolom A Google Sheets) |
-| `ar_data_calc` | `Ya` | Isi nilai sel dengan total Sisa Piutang |
-| `ar_data_inv_numb` | `No` | Nomor faktur per baris |
-| `ar_data_inv_dt` | `Ya` | Tanggal faktur per baris |
-| `ar_data_inv_due` | `Ya` | Jatuh tempo per baris |
-| `ar_data_inv_val` | `Ya` | Jumlah total faktur aktif |
-| `ar_data_inv_orig` | `Ya` | Nilai faktur asli per baris |
-| `ar_data_inv_ar` | `No` | Sisa piutang per baris |
-| `ar_data_inv_pay` | `No` | Titip bayar per baris (`Nilai Faktur − Sisa Piutang`, jika > 0) |
-| `ar_data_giro` | `Ya` | Tampilkan tanggal giro `(Tanggal JT)` per baris |
-| `ar_data_age` | `Ya` | Umur piutang dalam hari |
+* Mengevaluasi keberadaan URL utama:
 
----
+  * Jika `[OWING] url` kosong, memeriksa `[FBACKOW] url` dan mengunduh data cadangan ke `Owing_temp.xlsx`.
 
-## 📋 Format File Data Training
+  * Jika `[ARAVG] url` kosong, memeriksa `[FBACKARAVG] url` dan mengunduh data cadangan ke `Avg_temp.xlsx`.
 
-### `TheTrainningData.xlsx`
+* Dilengkapi header *User-Agent* peramban dan penanganan batas waktu (*timeout* 15 detik) untuk mencegah proses menggantung (*freeze*).
 
-File Excel berisi data historis. Kolom yang dibutuhkan:
+### `1_CopyData.py` — Ekstraktor Data AR & ML Bridge
 
-| Kolom | Nama | Deskripsi |
-|---|---|---|
-| A | *(bebas)* | Kolom data lain |
-| B | *(bebas)* | |
-| C | *(bebas)* | |
-| D | *(nominal)* | Nilai nominal order — digunakan `LookupData.py` untuk lookup |
-| Bebas | `Nama Customer dan Kota` | Nama pelanggan seperti ditulis di order sheet |
-| Bebas | `Ekstrak_Customer_Detail (F)` | Nama resmi dari file historis (diisi `LookupData.py`) |
-| Bebas | `Ekstrak_Customer_Detail (F2)` | Koreksi manual admin (prioritas tertinggi) |
-| Bebas | `Ekstrak_Customer_Detail (F3)` | Sumber alternatif ketiga |
+* Membaca konfigurasi jalur file `ARVIEWER.xlsm` dan lembar sumbernya (`arvi_ar_sheet`).
 
-### `Hasil_Latihan.xlsx`
+* Menggunakan algoritma **`auto_detect_header_row`**:
 
-Output `TrainingModel.py`. Kolom penting yang dibaca oleh `2_InjectDataToSS.py`:
+  * Memindai setiap baris file mentah untuk mencocokkan kata kunci: `NAMA PELANGGAN`, `NAMA CUSTOMER`, `NO. FAKTUR`, `NO FAKTUR`, `TGL FAKTUR`, `SISA PIUTANG`.
 
-| Kolom | Keterangan |
-|---|---|
-| `Nama Customer dan Kota` | Input asli (kunci lookup) |
-| `Hasil_Nama_Rekomendasi` | Nama kanonik hasil model |
+  * Mengabaikan baris kop judul dinamis pada Excel Accurate.
 
----
+* Membersihkan kolom kosong (`dropna(how="all", axis=1)`) dan menyimpannya sebagai `ARClean_temp.xlsx`.
 
-## 🧠 Algoritma Resolusi Nama Pelanggan
+* Mengambil berkas hasil latihan model ML dari jalur `ml_trainning` dan menyalinnya ke `Hasil_Latihan_temp.xlsx` di lingkungan kerja lokal `Dapur/`.
 
-### Saat Training (`TrainingModel.py`)
+### `2_AdjDateFormat.py` — Standardisasi Format Tanggal
 
-Model dilatih **sekali** dan hasilnya disimpan di `Hasil_Latihan.xlsx`. Empat lapis berjenjang:
+* Membaca `ARClean_temp.xlsx` secara cepat menggunakan engine `calamine` (dengan fallback `openpyxl`).
 
-```
-Untuk setiap baris input di TheTrainningData.xlsx:
+* Melakukan konversi format string tanggal pada kolom `Tgl Faktur` dan `Jatuh Tempo` menjadi format seragam bahasa Indonesia:
+  
 
-  LAPIS 1 — Local Match (prioritas tertinggi)
-    Jika kolom F2, F, atau F3 tidak kosong → gunakan langsung (skor 100%)
-    Status: "SUCCESS (Match Lokal)"
+  $$
+  \text{Hari} + \text{" "} + \text{Nama Bulan Singkat} + \text{" "} + \text{Tahun (YYYY)}
+  $$
 
-  LAPIS 2 — Exact Memori Historis
-    Jika input_clean persis cocok di kamus memori → ambil nilai dari kamus
-    Status: "SUCCESS (Match Exact Memori Historis)"
+  
+  *(Contoh: `15 Jan 2026`, `03 Mar 2026`).*
 
-  LAPIS 3 — RapidFuzz Token Set Ratio
-    Cari input paling mirip di kamus historis (threshold 75%)
-    Jika ditemukan → ambil nama target dari kamus
-    Status: "SUCCESS (RapidFuzz Match: '...')"
+* Menulis ulang pembaruan ke `ARClean_temp.xlsx` untuk mempermudah pemrosesan penanggalan downstream.
 
-  LAPIS 4 — TF-IDF + k-NN Cosine Similarity
-    Vectorize input dengan karakter n-gram (2–4)
-    Temukan 1 tetangga terdekat via k-NN
-    Jika similarity ≥ 0.65 → gunakan nama target tetangga
-    Status: "SUCCESS (ML Prediction - Match: '...')"
+### `3_InjectDataToSS.py` — Daemon & Sinkronisasi Google Sheets
 
-  Jika semua gagal:
-    Status: "GAGAL (Skor RapidFuzz & ML di bawah batas minimal)"
-```
+Inti operasional sinkronisasi data yang mengintegrasikan seluruh komponen:
 
-### Saat Runtime (`2_InjectDataToSS.py`)
+1. **Pustaka Data RAM Terpadu**:
 
-Digunakan untuk mencocokkan nama dari Google Sheets ke nama kanonik:
+   * Membaca konfigurasi `MAP.depo` untuk pola kode cabang (`SL|YY|MKS|MGL|...`).
+
+   * Memuat `Hasil_Latihan_temp.xlsx` ke dalam `ml_dict` dan `ml_list`.
+
+   * Memuat `ARClean_temp.xlsx` dan memfilter transaksi:
+
+     * Wajib memiliki `Nama Penjual` yang mengandung kata `"SR"`.
+
+     * Filter spesifik produk (`ar_key_filter`) pada kolom `Nama Kontak`, `Nama Penjual`, atau `Nama Pelanggan`.
+
+     * Filter pencegahan fraud jika `ar_data_fraud = No`.
+
+     * Mengurutkan faktur secara kronologis berdasarkan tanggal faktur dan nomor faktur.
+
+     * Menyusun indeks memori `ar_memory` berdasarkan nama pelanggan, nama kontak, dan kode pelanggan terstandarisasi (`CODE_...`).
+
+2. **Koneksi Google Sheets API (gspread)**:
+
+   * Terhubung menggunakan Service Account dari `credentials.json`.
+
+   * Mengambil seluruh data sheet order secara sekaligus (*single read*) per produk yang aktif (`irc`, `zn`, dst.).
+
+3. **Logika Pemrosesan Baris Per Baris**:
+
+   * Mendeteksi baris dengan kolom target yang masih kosong.
+
+   * Mengevaluasi entri *New Opening Outlet* (NOO) berdasarkan `[GENERAL] gen_new_cust`.
+
+   * Menyelesaikan nama resmi pelanggan (`resolve_target_name_fast`).
+
+   * Menarik seluruh faktur aktif pelanggan (`get_ar_rows_fast`).
+
+   * Membuat arsip laporan Excel lokal per pelanggan via `simpan_ar_ke_local_excel`.
+
+   * Mencocokkan metrik kredit dari `Avg_temp.xlsx` berdasarkan kode pelanggan resmi.
+
+   * Menyusun catatan sel (*cell note*) terstruktur dengan format blok bulanan dan penanda status khusus.
+
+4. **Batch Updating**:
+
+   * Mengelompokkan modifikasi sel dan catatan ke dalam batch maksimal 300 pembaruan per panggilan API untuk stabilitas jaringan.
+
+5. **Mode Standby**:
+
+   * Menghitung waktu tunggu berdasarkan `ar_time_interval` dan melakukan eksekusi berkala secara otomatis.
+
+### `LookupData.py` — Harvester Data Order Historis
+
+* Memindai direktori `FOLDER_BASE` secara rekursif untuk seluruh berkas `.xlsx` dan `.xls` non-temporary.
+
+* Membedah nama file arsip dengan pola: `Sales, CustomerDetail, SRCode, TglNota.xlsx`.
+
+* Membaca nilai nominal pada tabel arsip untuk membangun kamus memori nominal unik:
+  
+
+  $$
+  \text{kamus\_nominal}[\text{Nominal}] = (\text{Sales}, \text{CustomerDetail}, \text{SRCode}, \text{TglNota})
+  $$
+
+* Mengisi kembali kolom E sampai H pada `TheTrainningData.xlsx` secara instan.
+
+### `TrainingModel.py` — Pelatihan Model Klasifikasi Hybrid
+
+* Menghapus derau kode barang (`KODE_BARANG_KOTOR` seperti `IRC`, `ZN`, `TT`, `BD`, `TL`, `MC`, `TC`, `FL`, `SL`, `HD`) dari nama pelanggan resmi.
+
+* Memprioritaskan sumber referensi data: **F2** (Koreksi manual admin) $\rightarrow$ **F** (Hasil ekstraksi Lookup) $\rightarrow$ **F3** (Referensi alternatif).
+
+* Membangun model machine learning berbasis Scikit-Learn:
+
+  * `TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 4))` untuk menangkap kemiripan sub-kata dan singkatan.
+
+  * `NearestNeighbors(n_neighbors=1, metric="cosine")` untuk pencarian kedekatan vektor.
+
+* Menyusun 4 tingkatan resolusi (*Local Match*, *Exact History Memory*, *RapidFuzz Match*, dan *ML Cosine Prediction*) dengan ambang batas yang ketat.
+
+## 🧠 Logika Resolusi Nama & Pencegahan False-Positive
+
+Sistem ini menerapkan serangkaian lapisan validasi untuk memastikan bahwa variasi nama di Google Sheets tidak tertukar dengan pelanggan lain:
 
 ```
-resolve_target_name_fast(raw_key):
-  1. Exact ke ml_dict (dari Hasil_Latihan)  → threshold: exact
-  2. Exact ke fb_dict (dari FBackCust)      → threshold: exact
-  3. Fuzzy ke fb_list via RapidFuzz         → threshold: 60%
-  4. Fallback: gunakan raw_key apa adanya
+[Nama Mentah dari Google Sheets]
+       │
+       ▼
+1. Pengecekan Cache Resolusi (In-Memory)
+       │  (Jika sudah pernah diselesaikan pada iterasi ini, ambil langsung)
+       ▼
+2. Evaluasi [BRANCH_RULES] di config.conf
+       │  (Contoh: kata kunci "sumo" DAN "godong" -> "CV. SUMO SUKSES SENTOSA GODONG")
+       ▼
+3. Pencocokan Exact pada ml_dict (Hasil Pelatihan ML)
+       │  (Jika string bersih cocok sempurna dengan data pelatihan)
+       ▼
+4. Fuzzy Matching RapidFuzz (Token Set Ratio & WRatio >= 65.0)
+       │
+       ▼
+5. Dynamic Stopwords & Token Coverage Verification (validate_ml_match)
+       │
+       ├─► Ekstraksi Stopwords Dinamis:
+       │     Menganalisis seluruh korpus nama di ARClean dan Data ML.
+       │     Kata/wilayah yang muncul >= 1.5% dari total entri diklasifikasikan
+       │     sebagai stopwords (misal: "toko", "motor", "jaya", "semarang").
+       │
+       └─► Verifikasi Coverage:
+             Setiap kata inti (non-stopwords) dari input target WAJIB memiliki
+             pasangan atau prefiks yang valid pada kandidat nama.
+             Jika tidak lolos -> MATCH DITOLAK!
+       │
+       ▼
+Fallback: Jika tidak ada yang lolos, gunakan string mentah asli.
 
-get_ar_rows_fast(target_clean):
-  1. Exact ke ar_memory                     → threshold: exact
-  2. Fuzzy ke ar_memory keys via RapidFuzz  → threshold: 80%, limit 3
 ```
 
----
+## 📤 Format Output: Nilai Sel, Note, & Arsip Lokal
 
-## 📤 Format Output: Cell Value & Cell Note
+### 1. Nilai Sel Google Sheets (`userEnteredValue`)
 
-### Nilai Sel
+Nilai sel diisi dengan total **Sisa Piutang** seluruh faktur aktif dalam format numerik IDR bersih tanpa desimal (misal: `1.234.567`). Jika pelanggan berstatus **NOO**, sel akan diisi dengan angka `0` (apabila `ar_data_calc = Ya`).
 
-Total `Sisa Piutang` seluruh faktur aktif dalam format IDR:
-```
-1.234.567
-```
+### 2. Format Catatan Sel (`note`)
 
-### Cell Note
+Catatan sel disusun rapi dengan struktur blok multi-kolom yang mudah dibaca oleh admin dan tim sales:
 
 ```
-Toko Makmur Mgl     Toko Makmur     IRC
-Tanggal Order: 15/04/2026
+MGL-102	TOKO MAJU JAYA MOTOR	IRC
+Tanggal Order: 15/12/2026
 
 ========================================
 RINGKASAN PERFORMA PIUTANG
 ========================================
-Piutang                  :  1.234.567
-Total Faktur Aktif (Inv) :  4
+Piutang					 :  1.234.567 
+Tiering					 : TIER 1
+Avg Umur Piutang		 : 32
+Avg Nilai Faktur			 : 4.500.000
+Avg Jumlah Faktur		 : 5
+Total Faktur Aktif (Inv)	 :  3 
+
+Plafon Kredibilitas		 :  25.000.000 
+Rata-Rata Bayar			 :  5.200.000 
+Rata-Rata History Bayar	 :  28 Hari
 
 ========================================
 DAFTAR RINCIAN FAKTUR AKTIF
 ========================================
+INV-2026-0891	12 Okt 2026	12 Nov 2026	5.000.000	500.000	Ttp Byr: 4.500.000	64	HR (OWING)
 
-15 Jan 2026   15 Feb 2026   1.000.000   30 HR
-22 Jan 2026   22 Feb 2026   500.000     37 HR (JT BG 15 Mar 2026)
+INV-2026-1102	02 Nop 2026	02 Des 2026	3.500.000	3.500.000	43	HR (15 Des 2026)
+INV-2026-1145	20 Nop 2026	20 Des 2026	2.000.000	2.000.000	25	HR
 
-01 Feb 2026   01 Mar 2026   400.000     13 HR
-10 Feb 2026   10 Mar 2026   334.567     5 HR
 ```
 
-Fitur khusus cell note versi ML Edition:
-- **Header 3 kolom:** nama mentah (raw), nama kanonik (ML), nama produk
-- **Baris faktur diurutkan** per tanggal faktur (ascending)
-- **Pemisah bulan otomatis** — baris kosong disisipkan di antara kelompok bulan berbeda
-- **Tanggal giro** `(Tanggal JT)` ditampilkan jika tersedia di data AR
+**Karakteristik Tampilan Note:**
 
----
+* **Baris Header**: Menampilkan `[Kode Pelanggan] [Tab] [Nama Resmi Rekomendasi ML] [Tab] [Produk]`.
 
-## 🔑 Setup Google Sheets API
+* **Pemisah Antar-Bulan**: Rincian faktur secara otomatis dipisahkan dengan baris kosong apabila terjadi pergantian bulan/tahun terbit faktur.
 
-### 1. Buat Service Account
+* **Tag Khusus Faktur**:
 
-1. Buka [Google Cloud Console](https://console.cloud.google.com/) → buat/pilih project.
-2. Aktifkan **Google Sheets API** dan **Google Drive API**.
-3. Buka **IAM & Admin → Service Accounts** → buat Service Account baru.
-4. Di tab **Keys** → buat key baru tipe **JSON** → file terunduh otomatis.
+  * `(OWING)`: Ditambahkan jika nomor faktur terdaftar pada file `Owing_temp.xlsx`.
 
-### 2. Pasang kredensial
+  * `(DD MMM YYYY)`: Menampilkan tanggal jatuh tempo giro bilyet jika terdapat informasi pada kolom `Tanggal JT`.
 
-Ganti isi `Dapur/credentials.json` dengan file JSON Service Account Anda.
+  * `(CASE)` atau `(FRAUD)`: Ditambahkan jika nama penjual memuat indikasi akun pengawasan khusus.
 
-### 3. Berikan akses ke Google Sheets
+### 3. Arsip Laporan Excel Lokal (`save_to_local`)
 
-Tambahkan `client_email` dari `credentials.json` sebagai **Editor** di setiap Google Sheets yang dikonfigurasi (`ar_url_irc`, `ar_url_zn`, dst.).
+Untuk setiap pelanggan yang memiliki faktur aktif, sistem membuat file Excel resmi secara otomatis pada folder `save_to_local`:
 
-### 4. Struktur Google Sheets target
+* **Format Penamaan**: `[Nama Pelanggan Resmi], [Nama Kontak], [Nama Penjual] , [DD MMM YY].xlsx`
 
-- Baris pertama = header kolom
-- Kolom `ar_key_col_xxx` = berisi nama pelanggan per baris order
-- Kolom `ar_target_col_xxx` = akan diisi otomatis (awalnya kosong)
-- Kolom A = tanggal order (digunakan jika `ar_data_dt_order = Ya`)
+* **Tipografi & Styling**: Menggunakan font Arial 10pt dengan header bercetak tebal berwarna biru gelap (`#000266`).
 
----
+* **Formula Otomatis**: Menyertakan baris total pada baris akhir dengan formula bawaan Excel `=SUM(F2:F...)` dan `=SUM(G2:G...)` dengan format angka `#,##0`.
 
-## 🛠️ Troubleshooting
+## ⚙️ Referensi Parameter Konfigurasi (`config.conf`)
 
-### ❌ `File 'Hasil_Latihan.xlsx' TIDAK ditemukan di dalam folder 'ML'`
-Pelatihan model belum dijalankan. Jalankan `ML/TrainingModel.py` terlebih dahulu untuk menghasilkan file ini.
+Berkas `config.conf` menggunakan format INI standar dengan penanganan komentar (`#` atau `;`):
 
-### ❌ `File ARVIEWER tidak ditemukan pada path: ...`
-Path di `[DIR] arvi` di `config.conf` tidak valid. Pastikan path menunjuk ke file `ARVIEWER.xlsm` yang benar dan bisa diakses. Gunakan path absolut untuk menghindari ambiguitas.
+### 1. `[GROUP_KEYWORDS]` & `[BRANCH_RULES]`
 
-### ❌ `Kolom target 'Nama Pelanggan' tidak ditemukan pada file 'ARClean_temp.xlsx'`
-Sheet `Source` di ARVIEWER.xlsm tidak mengandung header yang dikenali. `1_CopyData.py` akan gagal mendeteksi header. Pastikan sheet berisi minimal salah satu kolom: `NAMA PELANGGAN`, `NO. FAKTUR`, `TGL FAKTUR`, atau `SISA PIUTANG`.
+Digunakan untuk menangani pelanggan berstatus grup atau pencabangan khusus:
 
-### ❌ `[MELEWATI PRODUK IRC] URL (ar_url_irc) tidak diisi di config.conf`
-Kolom `ar_url_irc` kosong. Isi URL Google Sheets yang sesuai. Produk ini akan di-skip sampai URL diisi.
+```
+[GROUP_KEYWORDS]
+manis = manis
+depo = manis
+kw_1 = mugi
+nusa indah = nusa indah
 
-### ❌ `[ERROR] Kolom target di Google Sheets tidak ditemukan`
-Nilai `ar_key_col_xxx` atau `ar_target_col_xxx` tidak ada di baris pertama (header) sheet Google Sheets. Periksa ejaan dan spasi — pencocokan bersifat case-insensitive tapi spasi ekstra dapat memengaruhi hasil.
+[BRANCH_RULES]
+sumo|godong = CV. SUMO SUKSES SENTOSA GODONG
+sumo|purwodadi = CV. SUMO SUKSES SENTOSA
 
-### ❌ Banyak baris di Google Sheets tidak terisi meski ada data AR
-Kemungkinan: (1) resolusi nama gagal → nama kanonik berbeda dari `Nama Pelanggan` di ARClean; (2) filter SR tidak terpenuhi — pastikan data AR di ARVIEWER sudah diperbarui dan `Nama Penjual` mengandung "SR"; (3) filter `ar_key_filter` terlalu ketat — periksa isi kolom `Nama Kontak` di ARClean.
+```
 
-### ❌ `Error: tidak ada data historis valid untuk melatih model`
-`TheTrainningData.xlsx` tidak memiliki baris dengan kolom `Nama Customer dan Kota` dan setidaknya satu kolom F/F2/F3 terisi. Jalankan `LookupData.py` terlebih dahulu atau isi manual beberapa baris referensi.
+### 2. `[GENERAL]` & `[MAP]`
 
-### ❌ Nama yang diresolved salah padahal ada di ML dict
-Cek file `Hasil_Latihan.xlsx` — cari baris dengan `Nama Customer dan Kota` yang relevan dan lihat kolom `Status_Pencocokan`. Jika `GAGAL`, pertimbangkan menambahkan koreksi manual di kolom `Ekstrak_Customer_Detail (F2)` dan latih ulang model.
+```
+[GENERAL]
+gen_new_cust = NOO, Noo
 
-### ❌ Error autentikasi Google
-Periksa `Dapur/credentials.json` — pastikan `private_key` tersalin lengkap dengan `-----BEGIN PRIVATE KEY-----` dan `-----END PRIVATE KEY-----`.
+[MAP]
+depo = SL|YY|MKS|MGL|PW|PWT|PLU|SG|SMG|TGL|PA|KDI
 
----
+```
 
-## 📌 Catatan Penting
+* `gen_new_cust`: Daftar kata kunci penanda outlet baru (dipisahkan tanda koma).
 
-- **`LookupData.py` memiliki path hardcoded** — Ubah `FOLDER_BASE` di baris 8 sebelum menjalankan. Ini adalah skrip utilitas sekali pakai, bukan bagian dari pipeline otomatis.
-- **Pelatihan ulang diperlukan saat ada pelanggan baru** — Jika ada nama pelanggan baru yang terus gagal dicocokkan, tambahkan ke `TheTrainningData.xlsx` (minimal isi `Nama Customer dan Kota` dan `Ekstrak_Customer_Detail (F2)`), lalu jalankan ulang `TrainingModel.py` dan `1_CopyData.py`.
-- **Filter "SR" hardcoded** — Hanya baris AR dengan `Nama Penjual` mengandung "SR" yang masuk ke `ar_memory`. Ini tidak dapat diubah via `config.conf`. Pastikan data AR di ARVIEWER sudah benar.
-- **ARVIEWER.xlsm harus diperbarui terlebih dahulu** — Proyek ini membaca dari ARVIEWER, bukan langsung dari Accurate. Jalankan pipeline ARVIEWER untuk memperbarui data sebelum menjalankan pipeline ini.
-- **`credentials.json` bersifat rahasia** — Tambahkan ke `.gitignore`. Jangan commit ke repositori publik.
-- **Hanya sel kosong yang diisi** — Baris yang kolom `ar_target_col` sudah berisi nilai apapun tidak akan ditimpa. Kosongkan manual jika ingin memperbarui.
-- **Menambah produk baru** — Tambahkan blok konfigurasi `ar_url_newprod`, `ar_sheet_newprod`, dst. di `config.conf`, lalu tambahkan `"newprod"` ke `daftar_produk` di `2_InjectDataToSS.py`.
-- **`Hasil_Latihan.xlsx` di `ML/` adalah master** — `1_CopyData.py` hanya menyalin, tidak mengubah file di `ML/`. Update selalu bermula dari menjalankan ulang `TrainingModel.py`.
+* `depo`: Pola regex prefiks kode cabang/depo untuk standardisasi format kode pelanggan.
 
----
+### 3. `[OWING]`, `[ARAVG]`, `[FBACKOW]`, `[FBACKARAVG]`
+
+```
+[OWING]
+url = https://docs.google.com/spreadsheets/d/.../edit
+
+[ARAVG]
+url = https://docs.google.com/spreadsheets/d/.../edit
+
+[FBACKOW]
+url = https://docs.google.com/spreadsheets/d/.../edit
+
+[FBACKARAVG]
+url = https://docs.google.com/spreadsheets/d/.../edit
+
+```
+
+* Menampung URL Google Sheets untuk unduhan master data owing dan rata-rata performa kredit. Jika seksi utama kosong, modul downloader otomatis mengalihkan unduhan ke URL cadangan (`FBACK...`).
+
+### 4. `[OWCOLKEY]` & `[AVG]`
+
+```
+[OWCOLKEY]
+ow_excel_sheet = SOLO
+ow_excel_col = Nomor Invoice
+
+[AVG]
+avg_excel_sheet = IRCZN
+avg_excel_key = NO. PELANGGAN
+avg_excel_age = AVG UMUR PIUTANG
+avg_excel_val = AVG NILAI FAKTUR
+avg_excel_inv = JUMLAH INVOICE
+avg_excel_plaf = PLAFON
+avg_excel_pay = AVG BAYAR
+avg_excel_his = AVG HISTORY BAYAR (HARI)
+avg_excel_tier = TIERING
+
+```
+
+* Mendefinisikan nama sheet dan nama kolom target yang akan diekstrak dari `Owing_temp.xlsx` dan `Avg_temp.xlsx`.
+
+### 5. `[DIR]`
+
+```
+[DIR]
+arvi = E:\ADM IRC AND ZN\ARVIEWER.xlsm
+arvi_ar_sheet = Source
+arvi_name_out = Nama Pelanggan SS
+ml_trainning = E:\ADM IRC AND ZN\AR Pusat Machine Learning\ML\Hasil_Latihan_temp.xlsx
+save_to_local = E:\ADM IRC AND ZN\2026\DES\
+
+```
+
+* `arvi`: Jalur absolut file master `ARVIEWER.xlsm`.
+
+* `arvi_ar_sheet`: Nama sheet tabel AR utama di ARVIEWER.
+
+* `ml_trainning`: Jalur sumber file model hasil pelatihan ML.
+
+* `save_to_local`: Direktori penyimpanan otomatis arsip file Excel per pelanggan.
+
+### 6. `[AR]` — Konfigurasi Produk & Tampilan
+
+Parameter per produk dikonfigurasi melalui sufiks (contoh: `_irc`, `_zn`):
+
+| Parameter | Contoh Nilai | Keterangan | 
+| ----- | ----- | ----- | 
+| `ar_url_[suffix]` | `https://docs.google.com/...` | URL Google Sheets order target. | 
+| `ar_sheet_[suffix]` | `Sheet1` / `Form Responses 1` | Nama sheet/tab pada Google Sheets. | 
+| `ar_key_col_[suffix]` | `Nama Customer dan Kota` | Nama kolom pencarian pelanggan di Google Sheets. | 
+| `ar_target_col_[suffix]` | `Nominal Nota Belum Lunas` | Nama kolom target yang akan diisi nilai piutang. | 
+| `ar_key_filter_[suffix]` | `IRC` / `ZN` | Kata kunci filter produk pada kolom Kontak/Penjual. | 
+| `ar_time_interval` | `5` | Durasi jeda antar-eksekusi sinkronisasi (dalam menit). | 
+| `ar_data_fraud` | `No` / `Ya` | Menyaring atau menandai faktur berindikasi fraud. | 
+| `ar_data_codecus` | `Ya` / `No` | Menampilkan kode pelanggan resmi pada header note. | 
+| `ar_data_namecus` | `Ya` / `No` | Menampilkan nama resmi hasil ML pada header note. | 
+| `ar_data_calc` | `Ya` / `No` | Mengisi sel target dengan total nominal sisa piutang. | 
+| `ar_data_avg_plaf` | `Ya` / `No` | Menampilkan nilai Plafon Kredit dari data AVG. | 
+| `ar_data_avg_pay` | `Ya` / `No` | Menampilkan Rata-Rata Bayar dari data AVG. | 
+| `ar_data_avg_his` | `Ya` / `No` | Menampilkan Histori Lama Pembayaran (Hari). | 
+| `ar_data_owing` | `Ya` / `No` | Memeriksa dan menandai status invoice owing. | 
+| `ar_data_giro` | `Ya` / `No` | Mengurai dan menampilkan tanggal jatuh tempo bilyet giro. | 
+
+## 🔑 Setup Autentikasi Google Cloud Service Account
+
+1. Buka [Google Cloud Console](https://console.cloud.google.com/) dan buat project baru (atau gunakan project yang ada).
+
+2. Aktifkan API berikut pada menu **APIs & Services > Library**:
+
+   * **Google Sheets API**
+
+   * **Google Drive API**
+
+3. Masuk ke menu **IAM & Admin > Service Accounts**, lalu klik **Create Service Account**.
+
+4. Berikan nama (misalnya: `ar-sheets-sync-bot`), lalu selesaikan pembuatan akun.
+
+5. Pada daftar Service Account, klik titik tiga di samping akun yang baru dibuat > **Manage Keys** > **Add Key** > **Create new key** > pilih format **JSON**.
+
+6. Simpan file yang terunduh ke direktori `Dapur/` dengan nama tepat: **`credentials.json`**.
+
+7. Buka file JSON tersebut, salin alamat email pada baris `"client_email"` (misal: `ar-sheets-sync-bot@nama-project.iam.gserviceaccount.com`).
+
+8. Buka seluruh Google Sheets target yang tercantum pada `config.conf`, klik tombol **Bagikan (Share)**, dan tambahkan email Service Account tersebut sebagai **Editor**.
+
+## 🛠️ Penanganan Masalah Umum (Troubleshooting)
+
+### 1. `File 'config.conf' tidak ditemukan!` atau `File 'credentials.json' TIDAK ditemukan`
+
+* **Penyebab**: Menjalankan skrip dari subfolder tanpa path absolut atau file kredensial belum ditaruh di folder `Dapur/`.
+
+* **Solusi**: Selalu jalankan pipeline melalui `Jalankan Automasi.py` di folder root, dan pastikan file kredensial berada di `Dapur/credentials.json`.
+
+### 2. `File ARVIEWER tidak ditemukan pada path: ...`
+
+* **Penyebab**: Konfigurasi `arvi` pada section `[DIR]` mengarah ke drive atau jalur folder yang salah/terputus.
+
+* **Solusi**: Periksa kembali penamaan path absolut pada `config.conf`. Jika menggunakan penyimpanan eksternal, pastikan huruf drive (*drive letter* seperti `E:\`) tidak berubah.
+
+### 3. `Kolom target '...' tidak ditemukan di baris manapun pada file '...'`
+
+* **Penyebab**: Format nama header kolom pada file Excel `ARClean_temp.xlsx`, `Avg_temp.xlsx`, atau `Owing_temp.xlsx` tidak sesuai dengan konfigurasi.
+
+* **Solusi**: Periksa apakah nama kolom pada lembar sumber berubah. Sesuaikan parameter pada seksi `[AVG]` (`avg_excel_key`, `avg_excel_plaf`, dll.) atau `[OWCOLKEY]` di `config.conf`.
+
+### 4. Permintaan Terhenti dengan Pesan `Koneksi terlalu lama (Timeout)`
+
+* **Penyebab**: Jaringan internet lambat atau Google Sheets memblokir unduhan langsung.
+
+* **Solusi**: Periksa koneksi internet Anda. Modul `0_HDownloaderData.py` telah dilengkapi batas waktu 15 detik dan tautan failover untuk mengatasi kendala ini.
+
+### 5. Nama Pelanggan Tidak Dikenali / Tidak Ada Faktur yang Masuk
+
+* **Penyebab**: Nama yang diinput di Google Sheets terlalu menyimpang dan model ML belum pernah mempelajarinya.
+
+* **Solusi**: Buka `ML/TheTrainningData.xlsx`, tambahkan baris baru dengan nama pelanggan tersebut pada kolom `Nama Customer dan Kota`, isi nama resminya pada kolom `Ekstrak_Customer_Detail (F2)`, lalu jalankan ulang `python TrainingModel.py`.
+
+### 6. Nilai Piutang Tidak Bertambah Padahal Faktur Belum Lunas
+
+* **Penyebab**: Faktur tidak memenuhi kriteria filter hardcoded: kolom `Nama Penjual` wajib memuat kata `"SR"`, atau nama kontak tidak memuat filter produk (`IRC`/`ZN`).
+
+* **Solusi**: Periksa pembukuan di Accurate/ARVIEWER untuk memastikan bahwa faktur tersebut memang terdaftar di bawah salesman rayon/SR terkait.
 
 ## 📜 Lisensi
 
